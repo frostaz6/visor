@@ -54,6 +54,7 @@ class ChatGptPlan(context: Context, private val store: AssistantConfigStore) {
     enum class Why { DECLINED, NOT_ELIGIBLE, EXPIRED, OTHER }
 
     private val prefs = context.getSharedPreferences("chatgpt_plan", Context.MODE_PRIVATE)
+    init { LegacyChatGptMigration.run(context, prefs, store) }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val tokens = Mutex()
     private var flow: Job? = null
