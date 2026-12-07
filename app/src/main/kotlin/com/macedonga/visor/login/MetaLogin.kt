@@ -1,9 +1,7 @@
 package com.macedonga.visor.login
 
 import android.content.Context
-import android.net.Uri
 import android.os.Build
-import android.webkit.CookieManager
 import com.macedonga.visor.BuildConfig
 import com.macedonga.visor.core.identity.HttpPost
 import com.macedonga.visor.core.identity.KeystoreSealer
@@ -11,7 +9,11 @@ import com.macedonga.visor.core.identity.UrlConnectionPost
 import com.macedonga.visor.core.identity.bloks.BloksClient
 import com.macedonga.visor.core.identity.bloks.BloksHost
 import com.macedonga.visor.core.identity.bloks.BloksSession
+import com.macedonga.visor.core.identity.pyUrlencode
 import com.macedonga.visor.core.identity.token.AuthorizeRequest
+import com.macedonga.visor.core.identity.token.SessionEnded
+import com.macedonga.visor.core.identity.token.Token
+import com.macedonga.visor.core.identity.token.withToken
 import com.macedonga.visor.core.identity.token.WebLoginSource
 import com.macedonga.visor.log.EventLog
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -27,8 +29,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 
-/** The Meta login, for as long as the process lives. */
+/** The Meta login, sealed on disk. */
 @Singleton
 class MetaLogin @Inject constructor(
     @ApplicationContext private val context: Context,
@@ -43,7 +46,7 @@ class MetaLogin @Inject constructor(
         data object LoggedOut : Status
         data object Working : Status
         data object LoggedIn : Status
-        data class Failed(val reason: String) : Status
+        data object Failed : Status
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -56,12 +59,14 @@ class MetaLogin @Inject constructor(
         private set
 
     init {
-        scope.launch { refresh() }
+        refresh()
     }
 
+    /** Reads the sealed login off the main thread; a login under way is left as it is. */
     fun refresh() {
-        if (_status.value is Status.Working) return
-        _status.value = if (source.hasCachedLogin) Status.LoggedIn else Status.LoggedOut
+        scope.launch {
+            if (_status.value !is Status.Working) _status.value = if (source.hasCachedLogin) Status.LoggedIn else Status.LoggedOut
+        }
     }
 
     fun begin(): AuthorizeRequest = source.begin().also {
@@ -69,34 +74,26 @@ class MetaLogin @Inject constructor(
         log.add("Login: opening Meta's login page")
     }
 
-    /** What the login page saw: hosts, paths and statuses, never a query string. */
-    fun note(text: String) = log.add("Login page: $text")
-
-    /** The WebView caught the redirect. Exchange its code and cache the FRLA. */
-    fun finish(redirect: String) {
-        val request = pending
-        if (request == null) {
-            log.add("Login: a redirect arrived with no login under way; ignored")
-            return
-        }
-        pending = null
-        _status.value = Status.Working
-        val carried = Uri.parse(redirect).queryParameterNames.sorted().joinToString(", ").ifEmpty { "nothing" }
-        log.add("Login: Meta redirected back carrying $carried; exchanging the code")
-        scope.launch {
-            _status.value = try {
-                source.finish(redirect, request)
-                log.add("Login: code exchanged, Meta login cached")
-                log.add("Login: logged in to Meta")
-                Status.LoggedIn
-            } catch (error: Exception) {
-                log.add("Login failed: ${error.message}")
-                Status.Failed(error.message ?: error.javaClass.simpleName)
+    /** One query on Meta's ar GraphQL as the user, its answer as text. A token Meta has dropped is replaced, once. */
+    fun graphql(name: String, doc: String, variables: String): String {
+        val body = pyUrlencode(
+            linkedMapOf(
+                "fb_api_req_friendly_name" to name, "client_doc_id" to doc, "variables" to variables,
+                "method" to "post", "locale" to "en_US", "pretty" to "false", "format" to "json",
+            ),
+        ).toByteArray()
+        return source.withToken { token ->
+            post(token, body).also { answer ->
+                // OAuthException 190: the session behind the token has ended.
+                if (runCatching { JSONObject(answer).optJSONObject("error")?.optInt("code") }.getOrNull() == 190) throw SessionEnded()
             }
         }
     }
 
-    /** The native login (Meta's Bloks screens, as the Meta AI app runs them) for the request [begin] made. */
+    private fun post(token: Token, body: ByteArray): String =
+        String(UrlConnectionPost.post(GRAPH_URL, mapOf("Authorization" to "OAuth ${token.value}", "Content-Type" to "application/x-www-form-urlencoded"), body).body)
+
+    /** A native login session (Meta's Bloks screens) for the request [begin] made. */
     fun nativeSession(darkMode: Boolean, host: BloksHost): BloksSession {
         // Debug builds keep every answer, so a screen that misbehaves on a phone can be read afterwards.
         val dump = File(context.filesDir, "bloks").takeIf { BuildConfig.DEBUG }?.apply {
@@ -136,7 +133,7 @@ class MetaLogin @Inject constructor(
         )
     }
 
-    /** How the native login ended. A code goes through the same exchange as the web login's; a token is the FRLA. */
+    /** How the native login ended: a code is exchanged for the FRLA, a token is the FRLA. */
     fun finishNative(outcome: BloksSession.Outcome) {
         pending = null
         when (outcome) {
@@ -146,48 +143,71 @@ class MetaLogin @Inject constructor(
             }
             is BloksSession.Outcome.Failed -> {
                 log.add("Login failed: ${outcome.reason}")
-                _status.value = Status.Failed(outcome.reason)
+                _status.value = Status.Failed
             }
-            is BloksSession.Outcome.Code, is BloksSession.Outcome.Token -> {
-                _status.value = Status.Working
-                scope.launch {
-                    _status.value = try {
-                        if (outcome is BloksSession.Outcome.Code) {
-                            log.add("Login: Meta handed a code; exchanging it")
-                            source.finishCode(outcome.code)
-                        } else {
-                            log.add("Login: Meta handed the account token")
-                            source.finishToken((outcome as BloksSession.Outcome.Token).accessToken)
-                        }
-                        log.add("Login: logged in to Meta")
-                        Status.LoggedIn
-                    } catch (error: Exception) {
-                        log.add("Login failed: ${error.message}")
-                        Status.Failed(error.message ?: error.javaClass.simpleName)
-                    }
-                }
+            is BloksSession.Outcome.Code -> complete("Login: Meta handed a code; exchanging it") { source.finishCode(outcome.code) }
+            is BloksSession.Outcome.Token -> complete("Login: Meta handed the account token") { source.finishToken(outcome.accessToken) }
+        }
+    }
+
+    private fun complete(note: String, work: () -> Unit) {
+        _status.value = Status.Working
+        scope.launch {
+            _status.value = try {
+                log.add(note)
+                work()
+                log.add("Login: logged in to Meta")
+                Status.LoggedIn
+            } catch (error: Exception) {
+                log.add("Login failed: ${error.message}")
+                Status.Failed
             }
         }
     }
 
     companion object {
         private const val TRACE_LIMIT = 4L * 1024 * 1024
+        private const val GRAPH_URL = "https://ar-genai.graph.meta.com/graphql"
 
         /** Every Bloks call of the last native login, shared with the event log. */
         fun traceFile(context: Context): File = File(context.filesDir, "bloks-trace.log")
     }
 
+    @Volatile
+    private var cachedDeviceId: String? = null
+
     /** One id per install, as the Meta app keeps its `device_id`: the login's server state is tied to it. */
-    private val deviceId: String by lazy {
-        val prefs = context.getSharedPreferences("meta_login", Context.MODE_PRIVATE)
-        prefs.getString("device_id", null) ?: UUID.randomUUID().toString().also { prefs.edit().putString("device_id", it).apply() }
+    val deviceId: String
+        get() = cachedDeviceId ?: synchronized(this) {
+            cachedDeviceId ?: run {
+                val prefs = context.getSharedPreferences("meta_login", Context.MODE_PRIVATE)
+                (prefs.getString("device_id", null) ?: UUID.randomUUID().toString().also { prefs.edit().putString("device_id", it).apply() })
+                    .also { cachedDeviceId = it }
+            }
+        }
+
+    /** The cached FRLA and its device id for an encrypted backup, or null when logged out. */
+    fun exportLogin(): Pair<String, String>? {
+        val frla = source.cachedToken() ?: return null
+        return frla to deviceId
     }
 
-    /** Forget the cached login and the page's session, so the next login starts clean. */
+    /** Restores a cached Meta login from an encrypted backup, resealing it under this phone's keystore. */
+    fun restoreLogin(frla: String, deviceId: String?) {
+        if (!deviceId.isNullOrBlank()) {
+            synchronized(this) {
+                context.getSharedPreferences("meta_login", Context.MODE_PRIVATE).edit().putString("device_id", deviceId).apply()
+                cachedDeviceId = deviceId
+            }
+        }
+        source.finishToken(frla)
+        _status.value = Status.LoggedIn
+        log.add("Login: restored Meta login from backup")
+    }
+
+    /** Forget the cached login. */
     fun logOut() {
         source.logOut()
-        CookieManager.getInstance().removeAllCookies(null)
-        CookieManager.getInstance().flush()
         _status.value = Status.LoggedOut
         log.add("Login: logged out of Meta")
     }

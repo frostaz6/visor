@@ -14,20 +14,30 @@ import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pGroup
 import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
+import android.os.HandlerThread
+import android.os.Looper
+import android.telephony.TelephonyManager
+import com.macedonga.visor.core.connection.GlassesConnection
+import com.macedonga.visor.core.protocol.Wire
+import com.macedonga.visor.core.protocol.toBytes
 import com.macedonga.visor.core.session.DataXConnection
-import java.nio.ByteBuffer
 import java.security.SecureRandom
+import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.SocketFactory
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 
-/** svc10, ATC LinkManager2: moves the glasses onto a network. From lensbreak/readout/atc_wifi.py. */
+/** svc10, ATC LinkManager2: moves the glasses onto a network. */
 const val SVC_ATC = 10
 private const val MT_JOIN_ACCESS_POINT = 0x1010
-const val MT_JOIN_ACCESS_POINT_RESULT = 0x1011
+private const val MT_JOIN_ACCESS_POINT_RESULT = 0x1011
 
 /** LeaveAccessPoint, empty: the glasses drop off the network they joined. */
 const val MT_LEAVE_ACCESS_POINT = 0x1012
@@ -38,35 +48,13 @@ const val LINK_WIFI = 7
 /** Media cannot come over Wi-Fi this time, for [message]. */
 class WifiUnavailable(message: String, val kind: ImportProblem.Kind = ImportProblem.Kind.WIFI_FAILED) : Exception(message)
 
-/**
- * Why an import did not bring [handles] over, for a person to read. It belongs to those captures: it goes once they are
- * saved, and the next import starts without it.
- */
-data class ImportProblem(val kind: Kind, val detail: String = "", val handles: Set<String> = emptySet()) {
-    enum class Kind {
-        /** Android's Wi-Fi Direct took no call at all: only turning Wi-Fi off and on brings it back. */
-        WIFI_STUCK,
-        WIFI_FAILED,
-        GLASSES_DID_NOT_JOIN,
-        NO_WIFI_SESSION,
-        WIFI_OFF,
-        NOT_ALLOWED,
-        FAILED,
-
-        /** The glasses went quiet or away halfway: asleep in the closed case, or out of reach. */
-        CUT_OFF,
-
-        /** A file failed its checksum. The glasses count it delivered all the same. */
-        DAMAGED,
-
-        /** Everything came, but the phone's gallery would not take it. */
-        NOT_SAVED,
-    }
-}
-
 class JoinResult(val status: Int, val address: String?, val port: Int) {
     val ok: Boolean get() = status == 1 && !address.isNullOrEmpty() && port > 0
     val statusName: String get() = JOIN_STATUS.getOrElse(status) { "status $status" }
+    /** True when trying again shortly can help, not on bad input, disabled Wi-Fi, or throttling. */
+    val retryable: Boolean get() = status == 2 || status == 3 || status == 6 || status == 8
+    /** True after a Wi-Fi firmware restart or busy radio, which recovers over ~30 s. */
+    val transient: Boolean get() = status == 2 || status == 8
 }
 
 private val JOIN_STATUS = listOf(
@@ -86,20 +74,42 @@ const val BW_80MHZ = 3
  * [bandwidth] is what the Meta app sends, but joining they take the access point's width anyway:
  * the glasses' ATC applies it only to a SoftAP of their own.
  */
-suspend fun joinAccessPoint(connection: DataXConnection, ssid: String, passphrase: String, bandwidth: Int = BW_UNSPECIFIED) {
-    val uuid = UUID.randomUUID()
-    val raw = ByteBuffer.allocate(16).putLong(uuid.mostSignificantBits).putLong(uuid.leastSignificantBits).array()
-    val payload = ProtoWriter().string(1, ssid).string(2, passphrase).bytes(3, raw).varint(4, bandwidth.toLong()).build()
+private suspend fun joinAccessPoint(connection: DataXConnection, ssid: String, passphrase: String, bandwidth: Int = BW_UNSPECIFIED) {
+    val raw = UUID.randomUUID().toBytes()
+    val payload = Wire.fieldString(1, ssid) +
+        (if (passphrase.isNotEmpty()) Wire.fieldString(2, passphrase) else ByteArray(0)) +
+        Wire.fieldBytes(3, raw) +
+        Wire.fieldVarintNonZero(4, bandwidth.toLong())
     connection.sendOnService(SVC_ATC, MT_JOIN_ACCESS_POINT, payload)
 }
 
+/** Pick a reachable address from repeated NetworkAddress entries: IPv4 first, else non-link-local IPv6, else first. */
+private fun pickAddress(raw: List<ByteArray>): String? {
+    val all = raw.map { Wire.parse(it).bytes(3).decodeToString().substringBefore('/').trim() }.filter { it.isNotEmpty() }
+    return all.firstOrNull { '.' in it && ':' !in it }
+        ?: all.firstOrNull { !it.startsWith("fe80:", ignoreCase = true) }
+        ?: all.firstOrNull()
+}
+
 /** JoinAccessPointResult: 1 status, 2 addresses (NetworkAddress, the address as text in 3), 3 port. */
-fun parseJoinResult(payload: ByteArray): JoinResult {
-    val f = fields(payload)
-    val address = f[2].orEmpty().filterIsInstance<ByteArray>()
-        .map { fields(it).bytes(3).decodeToString() }
-        .firstOrNull { it.isNotEmpty() }
-    return JoinResult(f.long(1).toInt(), address, f.long(3).toInt())
+private fun parseJoinResult(payload: ByteArray): JoinResult {
+    val f = Wire.parse(payload)
+    return JoinResult(f.varint(1).toInt(), pickAddress(f.repeatedBytes(2)), f.varint(3).toInt())
+}
+
+/** JoinAccessPoint and its answer; null if none came in [timeoutMs]. [before] runs first, on the same turn. */
+suspend fun joinGlasses(
+    connection: GlassesConnection,
+    ssid: String,
+    passphrase: String,
+    bandwidth: Int = BW_UNSPECIFIED,
+    timeoutMs: Long,
+    before: suspend (DataXConnection) -> Unit = {},
+): JoinResult? = withTimeoutOrNull(timeoutMs) {
+    connection.serviceData
+        .onSubscription { connection.submit { before(it); joinAccessPoint(it, ssid, passphrase, bandwidth) } }
+        .first { it.serviceId == SVC_ATC && it.messageType == MT_JOIN_ACCESS_POINT_RESULT }
+        .let { parseJoinResult(it.payload) }
 }
 
 private const val MT_CREATE_SOFT_AP = 0x1000
@@ -123,25 +133,23 @@ private val SOFT_AP_STATUS = listOf("UNKNOWN", "SUCCESS", "INTERNAL_ERROR", "STA
  * mode where they take the width they are asked for; joining a network they take its width.
  */
 suspend fun createSoftAp(connection: DataXConnection, ssid: String, password: String, country: String) {
-    val uuid = UUID.randomUUID()
-    val raw = ByteBuffer.allocate(16).putLong(uuid.mostSignificantBits).putLong(uuid.leastSignificantBits).array()
-    val payload = ProtoWriter().varint(3, BAND_SOFT_AP_2GHZ).varint(4, SOFT_AP_CHANNEL).string(6, country).bytes(7, raw)
-        .bytes(8, ProtoWriter().string(1, ssid).string(2, password).build()).varint(9, BW_20MHZ.toLong()).build()
+    val raw = UUID.randomUUID().toBytes()
+    val credentials = Wire.fieldString(1, ssid) + Wire.fieldString(2, password)
+    val payload = Wire.fieldVarintNonZero(3, BAND_SOFT_AP_2GHZ) + Wire.fieldVarintNonZero(4, SOFT_AP_CHANNEL) +
+        Wire.fieldString(6, country) + Wire.fieldBytes(7, raw) + Wire.fieldBytes(8, credentials) +
+        Wire.fieldVarintNonZero(9, BW_20MHZ.toLong())
     connection.sendOnService(SVC_ATC, MT_CREATE_SOFT_AP, payload)
 }
 
 /** Their reply; the credentials they used, else [ssid] and [password], and port 20203 when they leave it out. */
 fun parseSoftApInfo(payload: ByteArray, ssid: String, password: String): SoftApInfo {
-    val f = fields(payload)
-    val address = f[2].orEmpty().filterIsInstance<ByteArray>()
-        .map { fields(it).bytes(3).decodeToString() }
-        .firstOrNull { it.isNotEmpty() }
-        ?.substringBefore('/')
-    val credentials = f[3].orEmpty().filterIsInstance<ByteArray>().firstOrNull()?.let(::fields)
+    val f = Wire.parse(payload)
+    val address = pickAddress(f.repeatedBytes(2))
+    val credentials = f.repeatedBytes(3).firstOrNull()?.let(Wire::parse)
     val theirSsid = credentials?.bytes(1)?.decodeToString().orEmpty()
     val theirPassword = credentials?.bytes(2)?.decodeToString().orEmpty()
     return SoftApInfo(
-        f.long(1).toInt(), address, f.long(4).toInt().takeIf { it > 0 } ?: GLASSES_PORT,
+        f.varint(1).toInt(), address, f.varint(4).toInt().takeIf { it > 0 } ?: GLASSES_PORT,
         theirSsid.ifEmpty { ssid }, theirPassword.ifEmpty { password },
     )
 }
@@ -161,7 +169,7 @@ class GlassesNetwork(private val context: Context) {
             .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .setNetworkSpecifier(specifier)
             .build()
-        val answered = java.util.concurrent.atomic.AtomicBoolean(false)
+        val answered = AtomicBoolean(false)
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 if (answered.compareAndSet(false, true)) waiting.resume(network)
@@ -185,8 +193,8 @@ class GlassesNetwork(private val context: Context) {
 
 /** The country code the glasses' network starts with: the mobile network's, else the phone's region. */
 fun countryCode(context: Context): String =
-    context.getSystemService(android.telephony.TelephonyManager::class.java)?.networkCountryIso?.uppercase()?.takeIf { it.length == 2 }
-        ?: java.util.Locale.getDefault().country.takeIf { it.length == 2 } ?: "US"
+    context.getSystemService(TelephonyManager::class.java)?.networkCountryIso?.uppercase()?.takeIf { it.length == 2 }
+        ?: Locale.getDefault().country.takeIf { it.length == 2 } ?: "US"
 
 /**
  * What Wi-Fi Direct needs at runtime: location before Android 13, Nearby devices from 13, and from
@@ -201,7 +209,55 @@ val wifiDirectPermissions: Array<String> = when {
 fun wifiDirectAllowed(context: Context): Boolean =
     wifiDirectPermissions.all { context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
 
+/** What reaching the glasses over a local network or SoftAP needs at runtime: local network access from Android 17. */
+val localNetworkPermissions: Array<String> = when {
+    Build.VERSION.SDK_INT >= 37 -> arrayOf(Manifest.permission.ACCESS_LOCAL_NETWORK)
+    else -> emptyArray()
+}
+
+fun localNetworkAllowed(context: Context): Boolean =
+    localNetworkPermissions.all { context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+
 fun wifiIsOn(context: Context): Boolean = context.getSystemService(WifiManager::class.java)?.isWifiEnabled == true
+
+/** The SSID of the Wi-Fi network the phone is on, when Android gives it. */
+@Suppress("DEPRECATION")
+fun phoneWifiSsid(context: Context): String? =
+    context.getSystemService(WifiManager::class.java)?.connectionInfo?.ssid
+        ?.removeSurrounding("\"")
+        ?.takeIf { it.isNotBlank() && it != "<unknown ssid>" }
+
+/** True when the phone has a path to a LAN or routed network: Wi-Fi on, Ethernet, or a VPN. */
+fun lanReachable(context: Context): Boolean {
+    if (wifiIsOn(context)) return true
+    val cm = context.getSystemService(ConnectivityManager::class.java) ?: return false
+    val caps = cm.activeNetwork?.let(cm::getNetworkCapabilities) ?: return false
+    return caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+}
+
+/**
+ * Socket factory for reaching the glasses on a regular Wi-Fi network. Null uses the phone's default route
+ * (Wi-Fi with internet, Ethernet, or VPN); when the phone is on an offline Wi-Fi while cellular is default,
+ * this binds to the Wi-Fi network so local addresses stay reachable.
+ */
+@Suppress("DEPRECATION")
+fun lanSocketFactory(context: Context): SocketFactory? {
+    val cm = context.getSystemService(ConnectivityManager::class.java) ?: return null
+    val active = cm.activeNetwork?.let(cm::getNetworkCapabilities)
+    if (active != null && (
+            active.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                active.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ||
+                active.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            )
+    ) {
+        return null
+    }
+    val wifi = cm.allNetworks.firstOrNull { net ->
+        val caps = cm.getNetworkCapabilities(net)
+        caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+    } ?: return null
+    return wifi.socketFactory.takeIf { runCatching { it.createSocket().close() }.isSuccess }
+}
 
 /** The frequency of the network the phone itself is on, or 0. */
 @Suppress("DEPRECATION")
@@ -218,12 +274,22 @@ fun radioTakesTurns(context: Context, own: Int, group: Int): Boolean {
     return Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE || context.getSystemService(WifiManager::class.java)?.isDualBandSimultaneousSupported != true
 }
 
+private const val ALPHABET = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+internal fun randomPassword(): String =
+    SecureRandom().let { r -> (1..20).map { ALPHABET[r.nextInt(ALPHABET.length)] }.joinToString("") }
+
+/** The Wi-Fi Direct group's band, as [PhoneGroup.create] takes it. */
+const val BAND_AUTO = 0
+const val BAND_2GHZ = 2
+const val BAND_5GHZ = 5
+
 /** A Wi-Fi Direct group this phone owns, the way the Meta app does it. The glasses only join. */
 class PhoneGroup(private val context: Context, private val note: (String) -> Unit = {}) {
     /** What the glasses are told to join: ours, or Android's own when it would only make one of its own. */
     var ssid = "DIRECT-Vi-Visor"
         private set
-    var passphrase: String = SecureRandom().let { random -> (1..20).map { ALPHABET[random.nextInt(ALPHABET.length)] }.joinToString("") }
+    var passphrase: String = randomPassword()
         private set
 
     private val manager: WifiP2pManager? = context.getSystemService(WifiP2pManager::class.java)
@@ -235,12 +301,12 @@ class PhoneGroup(private val context: Context, private val note: (String) -> Uni
     private val prefs = context.getSharedPreferences("wifi_direct", Context.MODE_PRIVATE)
 
     /**
-     * [band] 2 or 5 pins the group to 2.4 or 5 GHz; 0 lets the phone choose. Returns the frequency in MHz. A dropped
-     * channel or a group a killed run left up can make the first try fail, so a fresh channel tries again, and last
-     * Android makes a group with a name and password of its own.
+     * [band] [BAND_2GHZ] or [BAND_5GHZ] pins the group to 2.4 or 5 GHz; [BAND_AUTO] lets the phone choose. Returns the
+     * frequency in MHz. A dropped channel or a group a killed run left up can make the first try fail, so a fresh
+     * channel tries again, and last Android makes a group with a name and password of its own.
      */
     @SuppressLint("MissingPermission")
-    suspend fun create(band: Int = 0): Int {
+    suspend fun create(band: Int = BAND_AUTO): Int {
         val m = manager ?: throw WifiUnavailable("this phone has no Wi-Fi Direct")
         val last = phoneWifiMhz(context).takeIf { inBand(it, band) } ?: prefs.getInt(LAST_MHZ, 0).takeIf { inBand(it, band) } ?: 0
         var why = ""
@@ -300,6 +366,12 @@ class PhoneGroup(private val context: Context, private val note: (String) -> Uni
             }
             delay(RETRY_MILLIS)
         }
+        // A group left up on the wrong band, or late, goes with the channel.
+        channel?.let { ch ->
+            if (answered) act { m.removeGroup(ch, it) }
+            ch.close()
+        }
+        channel = null
         throw WifiUnavailable(
             "the phone would not create a Wi-Fi Direct group ($why)",
             if (answered) ImportProblem.Kind.WIFI_FAILED else ImportProblem.Kind.WIFI_STUCK,
@@ -313,14 +385,14 @@ class PhoneGroup(private val context: Context, private val note: (String) -> Uni
     private fun config(band: Int, mhz: Int) = WifiP2pConfig.Builder().setNetworkName(ssid).setPassphrase(passphrase).apply {
         when {
             mhz > 0 -> setGroupOperatingFrequency(mhz)
-            band == 2 -> setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_2GHZ)
-            band == 5 -> setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_5GHZ)
+            band == BAND_2GHZ -> setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_2GHZ)
+            band == BAND_5GHZ -> setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_5GHZ)
         }
     }.build()
 
     private fun inBand(mhz: Int, band: Int) = when (band) {
-        2 -> mhz in 2400..2500
-        5 -> mhz in 4900..5900
+        BAND_2GHZ -> mhz in 2400..2500
+        BAND_5GHZ -> mhz in 4900..5900
         else -> mhz > 0
     }
 
@@ -333,7 +405,6 @@ class PhoneGroup(private val context: Context, private val note: (String) -> Uni
     }
 
     private companion object {
-        const val ALPHABET = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
         const val ATTEMPTS = 3
         const val RETRY_MILLIS = 1_000L
         const val LAST_MHZ = "last_mhz"
@@ -349,13 +420,9 @@ class PhoneGroup(private val context: Context, private val note: (String) -> Uni
 }
 
 /** Wi-Fi Direct answers on a thread of its own, so nothing on the main thread can hold them up. */
-private val p2pLooper: android.os.Looper by lazy { android.os.HandlerThread("visor-p2p").apply { start() }.looper }
+private val p2pLooper: Looper by lazy { HandlerThread("visor-p2p").apply { start() }.looper }
 
-/**
- * A WifiP2pManager call: null on success, else its failure reason. A channel the framework has dropped never calls
- * back, and an import waiting on it forever blocked every later one: past a few seconds it counts as no answer. Success
- * comes back as its own value, so it can never be mistaken for that timeout.
- */
+/** A WifiP2pManager call: null on success, else its failure reason; NO_ANSWER past P2P_MILLIS, since a dropped channel never calls back. */
 private suspend fun act(call: (WifiP2pManager.ActionListener) -> Unit): Int? {
     val answer = withTimeoutOrNull(P2P_MILLIS) {
         suspendCancellableCoroutine<Int> { cont ->

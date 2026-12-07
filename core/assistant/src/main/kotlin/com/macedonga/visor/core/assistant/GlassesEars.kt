@@ -2,9 +2,11 @@ package com.macedonga.visor.core.assistant
 
 import android.content.Context
 import android.content.Intent
+import android.icu.util.ULocale
 import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaFormat
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -23,17 +25,21 @@ import kotlin.concurrent.thread
 /**
  * The server's ears. When the glasses leave recognition to the server (a follow-up after an answer, or a whole
  * Live AI session) they stream their microphone as Opus on s0; here it is decoded and fed to the phone's speech
- * recogniser as its audio source. [continuous] keeps one session going across utterances for Live AI; otherwise
- * it hears one stream, until [finish], and stops. Each utterance goes to [onUtterance] with when it began and
- * ended on the glasses' audio clock.
+ * recogniser as its audio source. One recogniser session runs across utterances until [finish] or [stop]. Each
+ * utterance goes to [onUtterance] with when it began and ended on the glasses' audio clock.
  */
 class GlassesEars(
     private val context: Context,
     private val locale: Locale,
-    private val continuous: Boolean,
     private val onUtterance: (text: String, startMs: Long, endMs: Long) -> Unit,
     private val onProblem: (String) -> Unit,
     private val onDone: () -> Unit = {},
+    /** The text so far of the utterance being spoken; asked of the recogniser only when given. */
+    private val onPartial: ((String) -> Unit)? = null,
+    /** The recogniser's confidence in the utterance [onUtterance] gets next, from 0 to 1, when it says. */
+    private val onConfidence: (Float) -> Unit = {},
+    /** Keep the decoded 16 kHz audio for [wav], even if the phone cannot run speech recognition. */
+    private val keepAudio: Boolean = false,
 ) {
     private val main = Handler(Looper.getMainLooper())
 
@@ -41,87 +47,80 @@ class GlassesEars(
     private var tag = speechTag(locale)
     private var recognizer: SpeechRecognizer? = null
     private var pipe: Array<ParcelFileDescriptor>? = null
+    private var writer: Thread? = null
     private val queue = LinkedBlockingQueue<ShortArray>(800)
-    private var opus: MediaCodec? = null
-    private val info = MediaCodec.BufferInfo()
+    private var decoder: MicOpusDecoder? = null
+
+    private class Piece(val atMs: Long, val samples: ShortArray)
+    private val recorded = ArrayDeque<Piece>()
+    private var recordedSamples = 0
+    private var takenUntilMs = Long.MIN_VALUE
 
     @Volatile
     private var accepting = false
+    @Volatile
+    private var recognizing = false
     private var usingOnDevice = false
     private var reconnected = false
     @Volatile
     private var closed = false
 
-    // The glasses' audio clock: the newest packet's time, and where the current utterance began.
+    // The glasses' audio clock: the newest packet's time, and where the current utterance began. An ears hears s0 or
+    // the headset, never both, so one of the two clocks stays 0.
     @Volatile
-    private var clockMs = 0L
+    private var headsetMs = 0L
+    private val clockMs: Long get() = (decoder?.clockMs ?: 0L) + headsetMs
     @Volatile
     private var speechFrom = 0L
-
-    // A chunk that did not parse, for the log.
-    private var odd: ByteArray? = null
 
     /** From now on audio is taken; the recogniser starts on the main thread and reads what was queued meanwhile. */
     fun start() {
         if (accepting || closed) return
-        if (!SpeechRecognizer.isRecognitionAvailable(context)) return onProblem("this phone has no speech recognition")
-        // The recogniser wants the microphone permission even when the audio is handed to it.
-        if (context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            return onProblem("speech recognition needs the microphone permission; allow it under Meta AI")
+        val canRecognize = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            SpeechRecognizer.isRecognitionAvailable(context) &&
+            context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!canRecognize && !keepAudio) {
+            when {
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU -> onProblem("hearing the glasses needs Android 13 or newer")
+                !SpeechRecognizer.isRecognitionAvailable(context) -> onProblem("this phone has no speech recognition")
+                else -> onProblem("speech recognition needs the microphone permission; allow it under Meta AI")
+            }
+            return
         }
-        opus = runCatching { opusDecoder() }.getOrElse {
+        decoder = runCatching { MicOpusDecoder(onProblem) }.getOrElse {
             onProblem("no Opus decoder: ${it.message}")
             return
         }
         accepting = true
-        main.post { listen() }
+        recognizing = canRecognize
+        if (canRecognize) main.post { listen() }
     }
 
-    /**
-     * One chunk from the glasses' s0 stream, repeated records of either `[u32 LE len][u32 LE ms][u32 BE opus len]
-     * [u32 BE range][opus]` (a follow-up) or `[u32 BE len][opus]` (the question itself, as the glasses send it in Italian,
-     * with no time: each packet's own length is counted).
-     */
+    /** One chunk from the glasses' s0 microphone stream. */
     fun hear(chunk: ByteArray) {
         if (!accepting) return
-        val b = ByteBuffer.wrap(chunk)
-        // A little-endian length read big-endian is far larger than the chunk, so this tells the two apart.
-        if (b.remaining() >= 5 && b.getInt(0) in 1..b.remaining() - 4) {
-            while (b.remaining() >= 5) {
-                val n = b.int
-                if (n <= 0 || n > b.remaining()) {
-                    if (odd == null) odd = chunk
-                    return
-                }
-                val packet = ByteArray(n).also { b.get(it) }
-                decode(packet, clockMs)
-                clockMs += opusMs(packet)
-            }
-            return
-        }
-        while (b.remaining() >= 16) {
-            b.order(ByteOrder.LITTLE_ENDIAN)
-            b.int
-            val ms = b.int.toLong() and 0xFFFFFFFFL
-            b.order(ByteOrder.BIG_ENDIAN)
-            val opusLen = b.int
-            b.int
-            if (opusLen <= 0 || opusLen > b.remaining()) {
-                if (odd == null) odd = chunk
-                return
-            }
-            val packet = ByteArray(opusLen).also { b.get(it) }
-            clockMs = ms
-            decode(packet, ms)
-        }
+        decoder?.decode(chunk, ::take)
+    }
+
+    private fun take(samples: ShortArray, ms: Long) {
+        if (keepAudio) keep(samples, ms)
+        if (recognizing) queue.offer(samples)
+    }
+
+    /** 16 kHz 16-bit mono PCM, from the glasses' microphone as a headset rather than from s0. */
+    fun hearPcm(samples: ShortArray) {
+        if (!accepting) return
+        take(samples, headsetMs)
+        headsetMs += samples.size * 1000L / RATE
     }
 
     /** The stream ended: what is queued still goes to the recogniser, then it hears the end and gives its result. */
     fun finish() {
         if (!accepting) return
         accepting = false
-        odd?.let { c -> onProblem("a microphone chunk did not parse: " + c.take(32).joinToString("") { "%02x".format(it) }) }
-        queue.offer(END)
+        decoder?.drain(::take)
+        decoder?.reportOdd()
+        if (recognizing) queue.offer(END) else main.post { close() }
     }
 
     /** Everything stops now, results or not. */
@@ -130,52 +129,50 @@ class GlassesEars(
         main.post { close() }
     }
 
-    @Synchronized
-    private fun decode(packet: ByteArray, ms: Long) {
-        val codec = opus ?: return
-        runCatching {
-            val i = codec.dequeueInputBuffer(5_000)
-            if (i >= 0) {
-                codec.getInputBuffer(i)!!.apply { clear(); put(packet) }
-                codec.queueInputBuffer(i, 0, packet.size, ms * 1000, 0)
+    /**
+     * The recorded audio as 16 kHz 16-bit mono WAV: from [fromMs] to [toMs] when an utterance's span is given, else
+     * everything heard since the last take. Null when shorter than [minMs] or silent.
+     */
+    fun wav(fromMs: Long? = null, toMs: Long? = null, minMs: Long = MIN_AUDIO_MS): ByteArray? {
+        val samples = synchronized(recorded) {
+            if (recorded.isEmpty()) return null
+            val last = recorded.last()
+            val end = toMs ?: (last.atMs + last.samples.size * 1000L / RATE)
+            val start = when {
+                fromMs != null && fromMs < end -> maxOf(takenUntilMs, fromMs - PRE_ROLL_MS)
+                fromMs != null -> maxOf(takenUntilMs, end - MAX_UTTERANCE_MS)
+                else -> takenUntilMs
             }
-            while (true) {
-                val o = codec.dequeueOutputBuffer(info, 0)
-                if (o < 0) break
-                val out = codec.getOutputBuffer(o)
-                if (out != null && info.size > 0) {
-                    out.position(info.offset)
-                    out.limit(info.offset + info.size)
-                    val pcm = ShortArray(info.size / 2)
-                    out.order(ByteOrder.nativeOrder()).asShortBuffer().get(pcm)
-                    // The decoder gives 48 kHz mono; the recogniser takes 16 kHz.
-                    queue.offer(ShortArray(pcm.size / 3) { k -> ((pcm[k * 3] + pcm[k * 3 + 1] + pcm[k * 3 + 2]) / 3).toShort() })
+            val pieces = recorded.filter { it.atMs + it.samples.size * 1000L / RATE > start && it.atMs <= end }
+            val total = pieces.sumOf { it.samples.size }
+            if (total < minMs * RATE / 1000) return null
+            val all = ShortArray(total).also { out ->
+                var at = 0
+                for (p in pieces) {
+                    p.samples.copyInto(out, at)
+                    at += p.samples.size
                 }
-                codec.releaseOutputBuffer(o, false)
+            }
+            val firstLoud = all.indexOfFirst { kotlin.math.abs(it.toInt()) >= SILENCE_FLOOR }
+            if (firstLoud < 0) return null
+            val trimFrom = if (fromMs == null) (firstLoud - (PRE_ROLL_MS * RATE / 1000).toInt()).coerceAtLeast(0) else 0
+            val trimmed = if (trimFrom > 0) all.copyOfRange(trimFrom, all.size) else all
+            if (trimmed.size < minMs * RATE / 1000) return null
+            takenUntilMs = maxOf(takenUntilMs, end)
+            trimmed
+        }
+        return wav16k(samples)
+    }
+
+    private fun keep(samples: ShortArray, ms: Long) {
+        if (samples.isEmpty()) return
+        synchronized(recorded) {
+            recorded.addLast(Piece(ms, samples))
+            recordedSamples += samples.size
+            while (recordedSamples > MAX_RECORDED_SAMPLES && recorded.size > 1) {
+                recordedSamples -= recorded.removeFirst().samples.size
             }
         }
-    }
-
-    /** How long an Opus packet plays, from its TOC byte (RFC 6716, 3.1). */
-    private fun opusMs(packet: ByteArray): Long {
-        val toc = packet[0].toInt() and 0xFF
-        val config = toc shr 3
-        val frameUs = when {
-            config < 12 -> intArrayOf(10_000, 20_000, 40_000, 60_000)[config and 3]
-            config < 16 -> intArrayOf(10_000, 20_000)[config and 1]
-            else -> intArrayOf(2_500, 5_000, 10_000, 20_000)[config and 3]
-        }
-        val frames = when (toc and 3) {
-            0 -> 1
-            3 -> if (packet.size > 1) packet[1].toInt() and 0x3F else 1
-            else -> 2
-        }
-        return frameUs.toLong() * frames / 1000
-    }
-
-    private fun intent() = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-        putExtra(RecognizerIntent.EXTRA_LANGUAGE, tag)
     }
 
     private fun listen() {
@@ -184,7 +181,7 @@ class GlassesEars(
         tag = SpeechModels.pick(locale)
         val (read, write) = ParcelFileDescriptor.createPipe().also { pipe = it }
         // On the phone if it holds the language, else the phone's usual recogniser.
-        val onDevice = onDeviceLanguages[tag] != false && SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
+        val onDevice = tag !in notOnDevice && SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
         val r = recognizer ?: (
             if (onDevice) SpeechRecognizer.createOnDeviceSpeechRecognizer(context) else SpeechRecognizer.createSpeechRecognizer(context)
             ).also {
@@ -192,19 +189,20 @@ class GlassesEars(
             usingOnDevice = onDevice
             it.setRecognitionListener(Listener())
         }
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, tag)
+        val intent = recognizeIntent(tag).apply {
             putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, read)
             putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
             putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
             putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, RATE)
             // One session for as long as the pipe is open; each utterance comes back as a segment.
             putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, RecognizerIntent.EXTRA_AUDIO_SOURCE)
+            if (onPartial != null) putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         }
         r.startListening(intent)
         val out = FileOutputStream(write.fileDescriptor)
-        thread(name = "glasses-ears") {
+        // The writer of the last pipe would race this one for the queue.
+        writer?.interrupt()
+        writer = thread(name = "glasses-ears") {
             try {
                 while (true) {
                     val chunk = queue.take()
@@ -225,12 +223,13 @@ class GlassesEars(
         }
     }
 
-    private fun close() {
-        if (closed) return
-        closed = true
-        accepting = false
+    /** The recogniser goes and the audio stays, as on a phone without recognition: [finish] closes the rest. */
+    private fun stopRecognizing() {
+        if (closed || !recognizing) return
+        recognizing = false
         queue.clear()
         queue.offer(END)
+        writer?.interrupt()
         pipe?.forEach { runCatching { it.close() } }
         pipe = null
         recognizer?.let { r ->
@@ -238,20 +237,35 @@ class GlassesEars(
             r.destroy()
         }
         recognizer = null
-        synchronized(this) {
-            opus?.let { runCatching { it.stop() }; it.release() }
-            opus = null
+        if (!accepting) close()
+    }
+
+    private fun close() {
+        if (closed) return
+        closed = true
+        accepting = false
+        queue.clear()
+        queue.offer(END)
+        writer?.interrupt()
+        pipe?.forEach { runCatching { it.close() } }
+        pipe = null
+        recognizer?.let { r ->
+            runCatching { r.stopListening() }
+            r.destroy()
         }
+        recognizer = null
+        decoder?.close()
+        decoder = null
         onDone()
     }
 
     // When the last few sessions began: a recogniser that ends at once every time is not listening.
     private val starts = ArrayDeque<Long>()
 
-    /** A continuous session that ended starts again on a fresh pipe; a single one is over. */
+    /** A session that ended starts again on a fresh pipe while audio is taken. */
     private fun ended() {
         main.post {
-            if (!continuous || !accepting) return@post close()
+            if (!accepting) return@post close()
             val now = System.currentTimeMillis()
             starts.addLast(now)
             while (starts.size > RESTARTS) starts.removeFirst()
@@ -259,6 +273,17 @@ class GlassesEars(
                 onProblem("speech recognition keeps ending at once; stopped listening")
                 return@post close()
             }
+            relisten(fresh = false)
+        }
+    }
+
+    /** Listening again on a fresh pipe; [fresh] on a new recogniser too. */
+    private fun relisten(fresh: Boolean) {
+        if (fresh) {
+            recognizer?.destroy()
+            recognizer = null
+        }
+        if (!closed) {
             pipe?.forEach { runCatching { it.close() } }
             listen()
         }
@@ -272,22 +297,28 @@ class GlassesEars(
         override fun onRmsChanged(rmsdB: Float) = Unit
         override fun onBufferReceived(buffer: ByteArray?) = Unit
         override fun onEndOfSpeech() = Unit
-        override fun onPartialResults(partialResults: Bundle?) = Unit
+        override fun onPartialResults(partialResults: Bundle?) {
+            val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim()
+            if (!text.isNullOrEmpty()) onPartial?.invoke(text)
+        }
         override fun onEvent(eventType: Int, params: Bundle?) = Unit
 
         override fun onError(error: Int) {
             // The phone has no model for this language yet: ask it to fetch one, and hear on its usual recogniser.
             if (usingOnDevice && (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED || error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE)) {
-                onDeviceLanguages[tag] = false
+                notOnDevice += tag
                 onProblem("no on-device speech model for ${tag}; asking the phone to download it, using its usual recogniser meanwhile")
                 main.post {
-                    recognizer?.let { r -> runCatching { r.triggerModelDownload(intent()) }; r.destroy() }
-                    recognizer = null
-                    if (!closed) {
-                        pipe?.forEach { runCatching { it.close() } }
-                        listen()
-                    }
+                    SpeechModels.prepare(context, locale, onProblem)
+                    relisten(fresh = true)
                 }
+                return
+            }
+            // Refused for want of the microphone, as with Visor in the background: with direct audio on, the model still
+            // gets the recording, so only the recogniser stops.
+            if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS && keepAudio) {
+                onProblem("speech recognition for $tag was refused (no microphone in the background); the audio goes to the model")
+                main.post { stopRecognizing() }
                 return
             }
             // Silence ends a session and the next one listens on; anything else stops listening for good.
@@ -295,17 +326,14 @@ class GlassesEars(
             // The recognition service dropped its connection: once, a fresh recogniser picks up where it was.
             if (error == SpeechRecognizer.ERROR_SERVER_DISCONNECTED && !reconnected) {
                 reconnected = true
-                main.post {
-                    recognizer?.destroy()
-                    recognizer = null
-                    if (!closed) {
-                        pipe?.forEach { runCatching { it.close() } }
-                        listen()
-                    }
-                }
+                main.post { relisten(fresh = true) }
                 return
             }
-            onProblem("speech recognition error $error; stopped listening")
+            onProblem(when (error) {
+                SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED -> "the phone has no speech recognition for $tag; stopped listening"
+                SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "speech recognition for $tag is unavailable; download its speech model or check the network"
+                else -> "speech recognition error $error for $tag; stopped listening"
+            })
             main.post { close() }
         }
 
@@ -323,7 +351,11 @@ class GlassesEars(
 
     private fun heard(bundle: Bundle?) {
         val text = bundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim()
-        if (!text.isNullOrEmpty()) onUtterance(text, speechFrom.takeIf { it > 0 } ?: clockMs, clockMs)
+        if (!text.isNullOrEmpty()) {
+            // Recognisers that do not score send no array, or 0 for every result.
+            bundle.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)?.firstOrNull()?.takeIf { it > 0f }?.let(onConfidence)
+            onUtterance(text, speechFrom.takeIf { it > 0 } ?: clockMs, clockMs)
+        }
         speechFrom = 0
     }
 
@@ -331,21 +363,195 @@ class GlassesEars(
         const val RATE = 16_000
         const val RESTARTS = 5
         const val RESTART_WINDOW_MS = 5_000L
+        const val MIN_AUDIO_MS = 200L
+        const val PRE_ROLL_MS = 500L
+        const val MAX_UTTERANCE_MS = 15_000L
+        const val MAX_RECORDED_SAMPLES = 30 * RATE
+        const val SILENCE_FLOOR = 150
         val END = ShortArray(0)
         /** Languages the on-device recogniser turned out not to hold, for the life of the process. */
-        val onDeviceLanguages = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+        val notOnDevice: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    }
+}
+
+/** 16-bit mono PCM at 16 kHz in a RIFF WAVE container, for providers that take WAV audio input. */
+internal fun wav16k(samples: ShortArray): ByteArray {
+    val dataBytes = samples.size * 2
+    val b = ByteBuffer.allocate(44 + dataBytes).order(ByteOrder.LITTLE_ENDIAN)
+    b.put("RIFF".toByteArray()).putInt(36 + dataBytes).put("WAVE".toByteArray())
+    b.put("fmt ".toByteArray()).putInt(16).putShort(1).putShort(1).putInt(16_000).putInt(32_000).putShort(2).putShort(16)
+    b.put("data".toByteArray()).putInt(dataBytes)
+    for (s in samples) b.putShort(s)
+    return b.array()
+}
+
+/**
+ * Unpacks and decodes the glasses' s0 Opus microphone stream to 16 kHz 16-bit mono PCM. Chunks carry repeated records
+ * of either `[u32 LE len][u32 LE ms][u32 BE opus len][u32 BE range][opus]` (a follow-up or Live AI) or `[u32 BE len][opus]`
+ * (a plain question, with no time: each packet's own length is counted). Audio-only glasses group their packets:
+ * `[u32 LE len][u32 LE ms][5 bytes]`, then `[u32 LE opus len][opus]` up to len (#80).
+ */
+internal class MicOpusDecoder(private val onProblem: (String) -> Unit) {
+    private val codec = opusDecoder()
+    private val info = MediaCodec.BufferInfo()
+    private var odd: ByteArray? = null
+    @Volatile
+    private var closed = false
+
+    @Volatile
+    var clockMs = 0L
+        private set
+
+    @Synchronized
+    fun decode(chunk: ByteArray, onSamples: (samples: ShortArray, clockMs: Long) -> Unit) {
+        if (closed) return
+        val b = ByteBuffer.wrap(chunk)
+        // A little-endian length read big-endian is far larger than the chunk, so this tells the two apart.
+        if (b.remaining() >= 5 && b.getInt(0) in 1..b.remaining() - 4) {
+            while (b.remaining() >= 5) {
+                val n = b.int
+                if (n <= 0 || n > b.remaining()) {
+                    if (odd == null) odd = chunk
+                    return
+                }
+                val packet = ByteArray(n).also { b.get(it) }
+                decodePacket(packet, clockMs, onSamples)
+                clockMs += opusDurationUs(packet) / 1000
+            }
+            return
+        }
+        while (b.remaining() >= 16) {
+            val at = b.position()
+            b.order(ByteOrder.LITTLE_ENDIAN)
+            val len = b.int
+            val ms = b.int.toLong() and 0xFFFFFFFFL
+            b.order(ByteOrder.BIG_ENDIAN)
+            val opusLen = b.int
+            b.int
+            if (opusLen in 1..b.remaining()) {
+                val packet = ByteArray(opusLen).also { b.get(it) }
+                clockMs = ms
+                decodePacket(packet, ms, onSamples)
+            } else if (!grouped(b, at, len, ms, onSamples)) {
+                if (odd == null) odd = chunk
+                return
+            }
+        }
+    }
+
+    private fun grouped(
+        b: ByteBuffer, at: Int, len: Int, ms: Long, onSamples: (samples: ShortArray, clockMs: Long) -> Unit,
+    ): Boolean {
+        val end = at + 4 + len
+        if (len < GROUP_HEAD + 5 || end > b.limit()) return false
+        b.order(ByteOrder.LITTLE_ENDIAN).position(at + 4 + GROUP_HEAD)
+        val packets = ArrayList<ByteArray>()
+        while (b.position() + 4 <= end) {
+            val n = b.int
+            if (n <= 0 || n > end - b.position()) return false
+            packets += ByteArray(n).also { b.get(it) }
+        }
+        if (b.position() != end) return false
+        var t = ms
+        for (packet in packets) {
+            clockMs = t
+            decodePacket(packet, t, onSamples)
+            t += opusDurationUs(packet) / 1000
+        }
+        return true
+    }
+
+    private fun decodePacket(packet: ByteArray, ms: Long, onSamples: (samples: ShortArray, clockMs: Long) -> Unit) {
+        var t = ms
+        runCatching {
+            codec.decode16k(packet, ms * 1000, info).forEach {
+                onSamples(it, t)
+                t += it.size * 1000L / 16_000
+            }
+        }
+    }
+
+    /** The end of the stream: the frames the codec still holds. */
+    @Synchronized
+    fun drain(onSamples: (samples: ShortArray, clockMs: Long) -> Unit) {
+        if (closed) return
+        var t = clockMs
+        runCatching {
+            val i = codec.dequeueInputBuffer(2_000)
+            if (i >= 0) codec.queueInputBuffer(i, 0, 0, clockMs * 1000, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+            while (true) {
+                val o = codec.dequeueOutputBuffer(info, 1_000)
+                if (o < 0) break
+                val out = codec.getOutputBuffer(o)
+                if (out != null && info.size > 0) {
+                    out.position(info.offset)
+                    out.limit(info.offset + info.size)
+                    val full = ShortArray(info.size / 2)
+                    out.order(ByteOrder.nativeOrder()).asShortBuffer().get(full)
+                    val pcm = ShortArray(full.size / 3) { k -> ((full[k * 3] + full[k * 3 + 1] + full[k * 3 + 2]) / 3).toShort() }
+                    onSamples(pcm, t)
+                    t += pcm.size * 1000L / 16_000
+                }
+                codec.releaseOutputBuffer(o, false)
+                if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
+            }
+        }
+    }
+
+    fun reportOdd() {
+        odd?.let { c ->
+            odd = null
+            onProblem("a microphone chunk of ${c.size} bytes did not parse: " + c.toHexString(0, minOf(64, c.size)))
+        }
+    }
+
+    @Synchronized
+    fun close() {
+        if (closed) return
+        closed = true
+        runCatching { codec.stop() }
+        codec.release()
+    }
+
+    private companion object {
+        // A grouped record's head after its length: the time and five bytes not decoded yet.
+        const val GROUP_HEAD = 9
     }
 }
 
 /** A recogniser language tag with a region, which the on-device models need. */
 fun speechTag(locale: Locale): String = when {
     locale.country.isNotEmpty() -> locale.toLanguageTag()
-    else -> when (locale.language) {
-        "en" -> "en-US"
-        "pt" -> "pt-BR"
-        "" -> "en-US"
-        else -> "${locale.language}-${locale.language.uppercase()}"
+    locale.language.isEmpty() -> "en-US"
+    else -> ULocale.addLikelySubtags(ULocale.forLocale(locale)).country.let { if (it.isEmpty()) locale.language else "${locale.language}-$it" }
+}
+
+internal fun recognizeIntent(tag: String): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+    .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+    .putExtra(RecognizerIntent.EXTRA_LANGUAGE, tag)
+
+/** One Opus packet through [opusDecoder], out as 16 kHz: it decodes at 48 kHz, so every three samples become one. */
+internal fun MediaCodec.decode16k(packet: ByteArray, ptsUs: Long, info: MediaCodec.BufferInfo): List<ShortArray> {
+    val i = dequeueInputBuffer(5_000)
+    if (i >= 0) {
+        getInputBuffer(i)!!.apply { clear(); put(packet) }
+        queueInputBuffer(i, 0, packet.size, ptsUs, 0)
     }
+    val decoded = ArrayList<ShortArray>()
+    while (true) {
+        val o = dequeueOutputBuffer(info, 0)
+        if (o < 0) break
+        val out = getOutputBuffer(o)
+        if (out != null && info.size > 0) {
+            out.position(info.offset)
+            out.limit(info.offset + info.size)
+            val pcm = ShortArray(info.size / 2)
+            out.order(ByteOrder.nativeOrder()).asShortBuffer().get(pcm)
+            decoded += ShortArray(pcm.size / 3) { k -> ((pcm[k * 3] + pcm[k * 3 + 1] + pcm[k * 3 + 2]) / 3).toShort() }
+        }
+        releaseOutputBuffer(o, false)
+    }
+    return decoded
 }
 
 /** SILK wideband in an Opus decoder: an OpusHead for one channel at 16 kHz, no pre-skip, the usual pre-roll. */

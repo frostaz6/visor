@@ -1,5 +1,5 @@
 # Builds the signed release APK for a version tag (v1.2.3) and publishes it as a GitHub release.
-# Run it by hand to get a draft release of the current main instead.
+# Run it by hand for a draft release of the branch it runs on.
 #
 # Secrets: VISOR_KEYSTORE_BASE64 (the PKCS12 keystore, base64), VISOR_KEYSTORE_PASSWORD, VISOR_KEY_ALIAS,
 # and Meta's app tokens VISOR_META_HW_TOKEN, VISOR_META_AR_TOKEN and VISOR_META_FRL_TOKEN (README, Build from source).
@@ -16,6 +16,9 @@ on:
 
 permissions:
   contents: write
+  # Build provenance for the APK.
+  id-token: write
+  attestations: write
 
 concurrency:
   group: release
@@ -44,6 +47,10 @@ jobs:
             echo "error: '$name' is not a version like 1.2.3 or 1.2.3-beta.1" >&2
             exit 1
           fi
+          if (( BASH_REMATCH[2] > 99 || BASH_REMATCH[3] > 99 )); then
+            echo "error: minor and patch must be under 100" >&2
+            exit 1
+          fi
           # 1.2.3 -> 10203, so every later version installs over the one before.
           code=$(( BASH_REMATCH[1] * 10000 + BASH_REMATCH[2] * 100 + BASH_REMATCH[3] ))
           {
@@ -53,7 +60,7 @@ jobs:
             echo "prerelease=$([ -n "${BASH_REMATCH[4]}" ] && echo true || echo false)"
           } >> "$GITHUB_OUTPUT"
 
-      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: 21
@@ -63,18 +70,20 @@ jobs:
           packages: platform-tools platforms;android-37.0 build-tools;37.0.0
           log-accepted-android-sdk-licenses: false
 
-      - uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
           cache-read-only: true
 
       - name: Check the secrets and restore the release key
         env:
           KEYSTORE_BASE64: ${{ secrets.VISOR_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.VISOR_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.VISOR_KEY_ALIAS }}
           META_HW_TOKEN: ${{ secrets.VISOR_META_HW_TOKEN }}
           META_AR_TOKEN: ${{ secrets.VISOR_META_AR_TOKEN }}
           META_FRL_TOKEN: ${{ secrets.VISOR_META_FRL_TOKEN }}
         run: |
-          for secret in KEYSTORE_BASE64 META_HW_TOKEN META_AR_TOKEN META_FRL_TOKEN; do
+          for secret in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS META_HW_TOKEN META_AR_TOKEN META_FRL_TOKEN; do
             if [ -z "${!secret}" ]; then
               echo "error: the VISOR_$secret secret is not set" >&2
               exit 1
@@ -103,6 +112,11 @@ jobs:
           mkdir -p dist
           cp "$apk" "dist/visor-$NAME.apk"
           (cd dist && sha256sum "visor-$NAME.apk" > "visor-$NAME.apk.sha256")
+
+      # Ties the APK to this workflow and commit: gh attestation verify visor-1.2.3.apk -R macedonga/visor
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/visor-*.apk
 
       - name: Publish the release
         env:
