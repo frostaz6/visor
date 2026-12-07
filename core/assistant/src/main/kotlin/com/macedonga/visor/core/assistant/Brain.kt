@@ -8,6 +8,7 @@ import com.macedonga.visor.core.assistant.mcp.PHOTO_DATA_URL
 import com.macedonga.visor.core.assistant.mcp.ToolAction
 import com.macedonga.visor.core.assistant.mcp.ToolResult
 import com.macedonga.visor.core.assistant.mcp.Toolbox
+import com.macedonga.visor.core.connection.objects
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.Normalizer
@@ -19,34 +20,49 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** Where an answer comes from. */
-enum class Provider { CLAUDE, OPENAI_COMPATIBLE, CHATGPT_PLAN }
-
 /** One question, its answer and what the tools did for it: the conversation behind the next question. */
 data class Exchange(val question: String, val answer: String, val actions: List<ToolAction> = emptyList())
 
+/** The question as the model reads it later: a turn sent as audio has no transcript. */
+private fun Exchange.asked(): String = question.ifBlank { "(spoken question)" }
+
 /** The answer as the model reads it later: with Visor's note of what the tools did, so words alone never pass for an action. */
 private fun Exchange.told(): String = if (actions.isEmpty()) answer else
-    answer + " [Visor: " + actions.joinToString("; ") { "${it.server} · ${it.what}, " + if (it.ok) "done" else "failed" } + "]"
+    answer + " [Visor: " + actions.joinToString("; ") { "${it.server.ifEmpty { "Phone" }} · ${it.what}, " + if (it.ok) "done" else "failed" } + "]"
+
+/** [past] as the conversation so far: each question and its answer. */
+private fun JSONArray.putPast(past: List<Exchange>): JSONArray = apply {
+    for (e in past) {
+        put(JSONObject().put("role", "user").put("content", e.asked()))
+        put(JSONObject().put("role", "assistant").put("content", e.told()))
+    }
+}
 
 /**
  * An answer, what the model chose to remember while giving it, and what it did with the person's tools. [ends]: the
- * model ended the conversation, so the glasses should stop listening after the answer.
+ * model ended the conversation, so the glasses should stop listening after the answer. [heardAudio]: the model answered
+ * from the recorded question rather than a transcript.
  */
-data class WebSource(val title: String, val url: String)
-
 data class Reply(
     val text: String, val remembered: List<String> = emptyList(), val actions: List<ToolAction> = emptyList(), val ends: Boolean = false,
-    val sources: List<WebSource> = emptyList(),
+    val heardAudio: Boolean = false,
 )
 
-private data class ChatGptCompletion(val text: String, val sources: List<WebSource> = emptyList())
+internal class LiveToolOutcome(
+    val result: ToolResult, val photo: ByteArray?, val remembered: List<String>, val actions: List<ToolAction>,
+)
+
+internal class LiveToolset(
+    val instructions: String,
+    val openAiTools: JSONArray,
+    val geminiDeclarations: JSONArray,
+    val call: suspend (name: String, input: JSONObject, latestFrame: ByteArray?) -> LiveToolOutcome,
+)
 
 /**
  * What one answer may use and what it did with it; [photo] is the glasses' JPEG that came with the question, [canEnd]
@@ -56,18 +72,16 @@ private class Turn(
     val box: Toolbox, var photo: ByteArray? = null, val glasses: GlassesToolbox? = null, val canEnd: Boolean = false,
     val capturePhoto: (suspend () -> ByteArray?)? = null,
     val cameraAction: (suspend (CameraAction) -> Boolean)? = null,
+    val apps: List<AppTool> = emptyList(),
 ) {
     val remembered = ArrayList<String>()
     val actions = ArrayList<ToolAction>()
+    // Apps' tools by the name the model sees, which [Brain.specs] gives them.
+    val appNames = HashMap<String, AppTool>()
     var ends = false
     var cameraRequested = false
-}
-
-/** What the assistant keeps about the wearer across conversations; the model adds and drops entries with its tools. */
-interface MemoryBook {
-    val memories: StateFlow<List<Memory>>
-    fun remember(text: String): Memory
-    fun forget(id: String): Memory?
+    // A tool ran: asking again would run it twice.
+    var toolsRan = false
 }
 
 /**
@@ -75,12 +89,6 @@ interface MemoryBook {
  * the model thinks anyway, and its answer needs room for that.
  */
 data class Fields(val reasoningOff: Boolean, val completionTokens: Boolean, val thinks: Boolean = false)
-
-/** Where [Fields] are kept, by address and model, until either changes. */
-interface FieldBook {
-    fun fields(key: String): Fields?
-    fun keep(key: String, fields: Fields)
-}
 
 /** Who the answer is for: spoken by the glasses, or read on the phone. */
 enum class Audience { GLASSES, PHONE }
@@ -115,20 +123,31 @@ enum class CameraAction(val tool: String, val title: String, val help: String, v
     ),
 }
 
-/** The model behind the assistant. The conversation comes with each question, from the diary; tools from [hub] and [phone]. */
+/** The model behind the assistant. The conversation comes with each question, from the diary; tools from [hub], [phone] and [handset]. */
 class Brain(
-    private val config: () -> AssistantConfig,
-    private val book: MemoryBook? = null,
-    private val hub: McpHub? = null,
-    private val fields: FieldBook? = null,
-    phone: Phone? = null,
-    private val chatGpt: ChatGptTokenSource? = null,
+    private val store: AssistantConfigStore, private val diary: Diary, private val hub: McpHub, phone: Phone, private val appTools: AppTools,
+    private val chatGpt: ChatGptPlan, handset: Handset,
 ) {
-    private val phoneTools = phone?.let(::PhoneTools)
+    private val phoneTools = PhoneTools(phone)
+    private val handsetTools = HandsetTools(handset) { messaging }
+
+    /** The phone's notifications, for the message tools; the assistant sets it. */
+    @Volatile
+    var messaging: Messaging? = null
+
+    private fun config() = store.config.value
+
+    /** The wearer's own wake phrase, when one is enrolled on the glasses. */
+    @Volatile
+    var wakePhrase: String? = null
+
+    private fun audioPrompt(): String =
+        wakePhrase?.let { AUDIO_PROMPT.replace("\"Hey Meta\"", "\"Hey Meta\" or \"$it\"") } ?: AUDIO_PROMPT
 
     /**
-     * The answer to [question] after [past], with [image] (a JPEG) when the glasses sent one; [canEnd] offers the
-     * end_conversation tool. Throws on any failure.
+     * The answer to [question] (or [audio], a WAV recording of it) after [past], with [image] (a JPEG) when the glasses
+     * sent one; [canEnd] offers the end_conversation tool. Should a model refuse [audio], [fallbackQuestion] answers
+     * instead and the model is marked as unable to take audio. Throws on any failure.
      */
     suspend fun answer(
         question: String,
@@ -141,10 +160,13 @@ class Brain(
         canEnd: Boolean = false,
         capturePhoto: (suspend () -> ByteArray?)? = null,
         cameraAction: (suspend (CameraAction) -> Boolean)? = null,
+        audio: ByteArray? = null,
+        fallbackQuestion: String = "",
+        byPhrase: Boolean = false,
     ): Reply = withContext(Dispatchers.IO) {
         // With the camera off only a stop goes without the model; the model answers the rest, its camera tools withheld.
-        val keyword = if (cameraAction != null && audience == Audience.GLASSES) {
-            cameraKeyword(question, locale)?.takeIf { it == CameraAction.STOP_RECORDING || config().vision }
+        val keyword = if (audio == null && cameraAction != null && audience == Audience.GLASSES) {
+            cameraKeyword(question, locale)?.takeIf { it in cameraTools(config()) }
         } else null
         if (keyword != null) {
             val turn = Turn(Toolbox(emptyList(), ""), cameraAction = cameraAction)
@@ -158,40 +180,62 @@ class Brain(
             }
             return@withContext Reply(text, actions = turn.actions)
         }
-        val c = config()
-        check(c.apiKey.isNotBlank() || c.provider != Provider.CLAUDE) { "no API key is set" }
+        val c = (if (byPhrase) config().phraseConfig else null) ?: ready()
         // The tools never stand in the way of an answer: without them the model still answers.
-        val turn = Turn(hub?.let { runCatching { it.toolbox() }.getOrNull() } ?: Toolbox(emptyList(), ""), image, glasses, canEnd, capturePhoto, cameraAction)
-        val system = (if (audience == Audience.PHONE) PHONE_PROMPT else SYSTEM_PROMPT) +
+        val box = try {
+            hub.toolbox()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            Toolbox(emptyList(), "")
+        }
+        val turn = Turn(box, image, glasses?.described(), canEnd, capturePhoto, cameraAction, appTools.tools())
+        val baseSystem = (if (audience == Audience.PHONE) PHONE_PROMPT else SYSTEM_PROMPT) +
             " It is ${ZonedDateTime.now().format(DateTimeFormatter.ofPattern("EEEE d MMMM yyyy, HH:mm", Locale.ENGLISH))}." +
             (if (audience == Audience.GLASSES) " The glasses are set to ${locale.getDisplayLanguage(Locale.ENGLISH)}." else "") +
             memoryPrompt() +
-            phoneTools?.prompt.orEmpty() +
+            phoneTools.prompt + handsetTools.prompt +
             (if (canEnd) END_PROMPT else "") +
             turn.box.prompt +
-            (if ((image != null || capturePhoto != null) && turn.box.tools.isNotEmpty()) PHOTO_PROMPT else "") +
+            (if ((image != null || capturePhoto != null) && turn.box.tools.isNotEmpty()) PHOTO_PROMPT else "")
+        fun systemFor(withAudio: Boolean) = baseSystem +
+            (if (withAudio) audioPrompt() else "") +
             (if (note.isNotBlank()) " $note" else "") +
-            (if (c.provider == Provider.CHATGPT_PLAN)
-                " Visor requested the ChatGPT model identifier: ${c.model.ifBlank { DEFAULT_CHATGPT_MODEL }}. " +
-                    "If asked which model is in use, report that configured identifier, not a guessed internal model."
-            else "") +
-            (if (c.instructions.isNotBlank()) " " + c.instructions else "")
+            if (c.instructions.isNotBlank()) " " + c.instructions else ""
         val recent = past.takeLast(MAX_EXCHANGES)
         val tokens = if (audience == Audience.PHONE) PHONE_TOKENS else GLASSES_TOKENS
-        val result = when (c.provider) {
-            Provider.CLAUDE -> ChatGptCompletion(claude(c, c.model.ifBlank { DEFAULT_CLAUDE_MODEL }, system, recent, question, image, tokens, c.webSearch, turn))
-            Provider.OPENAI_COMPATIBLE -> ChatGptCompletion(openAi(c, c.model, system, recent, question, image, tokens, turn))
-            Provider.CHATGPT_PLAN -> chatGptResponse(c.model, system, recent, question, image, turn, c.webSearch)
+        val search = c.webSearch && c.provider.search != null && !store.cannotSearch(c)
+        val sentAudio = audio?.takeIf { (c.audioInput || (question.isBlank() && fallbackQuestion.isBlank())) && c.provider.audio && !store.cannotHear(c) }
+        var usedAudio = sentAudio != null
+        val prompt = if (usedAudio) question.ifBlank { AUDIO_TURN_TEXT } else question.ifBlank { fallbackQuestion }
+        check(usedAudio || prompt.isNotBlank()) { "no question was heard" }
+        suspend fun tryAsk(sys: String, q: String, wav: ByteArray?, withSearch: Boolean): String = try {
+            ask(c, sys, recent, q, image, wav, tokens, withSearch, turn)
+        } catch (error: IllegalStateException) {
+            // A model that refuses the search still answers without it, and the settings say so. Not after a tool ran:
+            // asking again would run it twice.
+            if (!withSearch || turn.toolsRan || (error as? ModelRefused)?.why != null || !SEARCH_REFUSED.containsMatchIn(error.message.orEmpty())) throw error
+            ask(c, sys, recent, q, image, wav, tokens, false, turn).also { store.markCannotSearch(c) }
         }
-        val text = result.text.replace(VISOR_NOTE, "").trim()
+        val said = try {
+            tryAsk(systemFor(usedAudio), prompt, sentAudio, search)
+        } catch (error: IllegalStateException) {
+            if (!usedAudio || turn.toolsRan || (error as? ModelRefused)?.why != null || !SEARCH_REFUSED.containsMatchIn(error.message.orEmpty())) throw error
+            store.markCannotHear(c)
+            usedAudio = false
+            val fallback = question.ifBlank { fallbackQuestion }.trim()
+            if (fallback.isEmpty()) throw error
+            tryAsk(systemFor(false), fallback, null, search && !store.cannotSearch(c))
+        }
+        val searched = search && !store.cannotSearch(c)
+        val text = (if (searched) spoken(said) else said).replace(VISOR_NOTE, "").trim()
         check(text.isNotEmpty()) { "the model gave an empty answer" }
-        Reply(text, turn.remembered, turn.actions, turn.ends, result.sources)
+        Reply(text, turn.remembered, turn.actions, turn.ends, heardAudio = usedAudio)
     }
 
     /** One sentence for the wearer, in [locale]'s language, written from [what]; outside the conversation. */
     suspend fun phrase(what: String, locale: Locale): String = withContext(Dispatchers.IO) {
-        val c = config()
-        check(c.apiKey.isNotBlank() || c.provider != Provider.CLAUDE) { "no API key is set" }
+        val c = ready()
         val system = "You write one short sentence that smart glasses speak to their wearer, in " +
             "${locale.getDisplayLanguage(Locale.ENGLISH)}. Answer with that sentence only."
         write(c, c.model, system, what, 200)
@@ -199,8 +243,7 @@ class Brain(
 
     /** A day's lines for the diary, in [locale]'s language, from [exchanges] in order; with the lines' own model if one is set. */
     suspend fun dayLines(exchanges: String, locale: Locale): String = withContext(Dispatchers.IO) {
-        val c = config()
-        check(c.apiKey.isNotBlank() || c.provider != Provider.CLAUDE) { "no API key is set" }
+        val c = ready()
         val system = "You keep the diary of a person who wears smart glasses with a voice assistant. From the day's " +
             "exchanges with the assistant, write the day's entry: one to three short sentences in " +
             "${locale.getDisplayLanguage(Locale.ENGLISH)}, in the second person (\"You asked about...\"), dry and precise, " +
@@ -209,16 +252,83 @@ class Brain(
         write(c, c.linesModel.ifBlank { c.model }, system, exchanges, 300)
     }
 
+    /** The instructions, tool declarations and runner a live audio-to-audio session shares with text answers. */
+    internal suspend fun liveTools(
+        locale: Locale,
+        note: String,
+        glasses: GlassesToolbox? = null,
+        hasCamera: Boolean = false,
+        capturePhoto: (suspend () -> ByteArray?)? = null,
+        cameraAction: (suspend (CameraAction) -> Boolean)? = null,
+    ): LiveToolset = withContext(Dispatchers.IO) {
+        val c = config()
+        val box = try {
+            hub.toolbox()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            Toolbox(emptyList(), "")
+        }
+        val apps = appTools.tools()
+        val described = glasses?.described()
+        val seed = Turn(box, glasses = described, capturePhoto = capturePhoto, cameraAction = cameraAction, apps = apps)
+        val allSpecs = specs(c, seed)
+        val system = SYSTEM_PROMPT +
+            " It is ${ZonedDateTime.now().format(DateTimeFormatter.ofPattern("EEEE d MMMM yyyy, HH:mm", Locale.ENGLISH))}." +
+            " The glasses are set to ${locale.getDisplayLanguage(Locale.ENGLISH)}." +
+            memoryPrompt() +
+            phoneTools.prompt + handsetTools.prompt +
+            box.prompt +
+            (if ((hasCamera || capturePhoto != null) && box.tools.isNotEmpty()) PHOTO_PROMPT else "") +
+            (if (note.isNotBlank()) " $note" else "") +
+            if (c.instructions.isNotBlank()) " " + c.instructions else ""
+        val openAi = JSONArray()
+        val gemini = JSONArray()
+        for ((name, help, schema) in allSpecs) {
+            openAi.put(
+                JSONObject().put("type", "function").put("name", name).put("description", help)
+                    .put("parameters", JSONObject(schema.toString()).apply { remove("\$schema") }),
+            )
+            gemini.put(JSONObject().put("name", name).put("description", help).apply { geminiSchema(schema)?.let { put("parameters", it) } })
+        }
+        LiveToolset(system, openAi, gemini) { rawName, input, latestFrame ->
+            withContext(Dispatchers.IO) {
+                val name = rawName.removePrefix("$NAMESPACE.").removePrefix("${NAMESPACE}__")
+                val turn = Turn(box, photo = latestFrame, glasses = described, capturePhoto = capturePhoto, cameraAction = cameraAction, apps = apps)
+                turn.appNames.putAll(seed.appNames)
+                val out = runTool(name, input, turn)
+                LiveToolOutcome(out, if (name == PHOTO_TOOL && !out.isError) turn.photo else null, turn.remembered, turn.actions)
+            }
+        }
+    }
+
+    private fun ready(): AssistantConfig =
+        config().also { check(it.hasModel) { "no API key is set" } }
+
+    /** One answer from the provider, through the API that can [search] and take [audio] when asked to. */
+    private suspend fun ask(
+        c: AssistantConfig, system: String, past: List<Exchange>, question: String, image: ByteArray?, audio: ByteArray?,
+        tokens: Int, search: Boolean, turn: Turn,
+    ): String {
+        val model = c.answerModel
+        return when {
+            c.provider == Provider.CLAUDE -> claude(c, model, system, past, question, image, tokens, search, turn)
+            c.provider == Provider.CHATGPT -> responses(c, model, system, past, question, image, audio, tokens, search, turn)
+            (search || audio != null) && c.provider.search == WebSearch.GEMINI -> gemini(c, model, system, past, question, image, audio, tokens, search, turn)
+            search && c.provider.search == WebSearch.RESPONSES -> responses(c, model, system, past, question, image, audio, tokens, true, turn)
+            else -> openAi(c, model, system, past, question, image, audio, tokens, turn, if (search) chatSearch(c.provider) else null)
+        }
+    }
+
     private suspend fun write(c: AssistantConfig, model: String, system: String, text: String, tokens: Int): String = when (c.provider) {
         Provider.CLAUDE -> claude(c, model.ifBlank { DEFAULT_CLAUDE_MODEL }, system, emptyList(), text, null, tokens, false, null)
-        Provider.OPENAI_COMPATIBLE -> openAi(c, model, system, emptyList(), text, null, tokens, null)
-        Provider.CHATGPT_PLAN -> chatGptResponse(model, system, emptyList(), text, null, null, false).text
+        Provider.CHATGPT -> responses(c, model.ifBlank { c.answerModel }, system, emptyList(), text, null, null, tokens, false, null)
+        else -> openAi(c, model, system, emptyList(), text, null, null, tokens, null)
     }.trim().also { check(it.isNotEmpty()) { "the model gave an empty answer" } }
 
-    /** What the model knows of the wearer, and how to keep it. Empty when there is nowhere to keep it. */
+    /** What the model knows of the wearer, and how to keep it. */
     private fun memoryPrompt(): String {
-        val book = book ?: return ""
-        val known = book.memories.value
+        val known = diary.memories.value
         return " You can keep lasting facts about the wearer with the remember tool, and drop wrong or outdated ones with " +
             "forget. When the wearer mentions something that would help in later conversations (people and their names, " +
             "where they live or work, preferences, plans, what they own), end your answer by asking whether to remember " +
@@ -231,6 +341,7 @@ class Brain(
 
     /** A tool run for the model: remember or forget, or one of the person's servers'. What it is told back. */
     private suspend fun runTool(name: String, input: JSONObject, turn: Turn): ToolResult {
+        turn.toolsRan = true
         val cameraAction = CameraAction.entries.firstOrNull { it.tool == name }
         if (name == PHOTO_TOOL || cameraAction != null) {
             val result = if (turn.cameraRequested) ToolResult("a camera request was already made for this question; use that result", true) else {
@@ -252,33 +363,37 @@ class Brain(
                     ToolResult(error.message ?: "the glasses could not complete the camera request", true)
                 }
             }
-            if (cameraAction != null) turn.actions += ToolAction("Glasses", if (result.isError) "${cameraAction.title}: ${result.text.substringBefore(';')}" else cameraAction.title, !result.isError)
+            if (cameraAction != null) turn.actions += ToolAction("Glasses", cameraAction.title, !result.isError, kind = cameraAction.tool)
             return result
         }
         if (turn.canEnd && name == END_TOOL) {
             turn.ends = true
             return ToolResult("the glasses stop listening after your answer", false)
         }
-        val book = book
-        if (book != null && name == "remember") {
+        if (name == "remember") {
             val fact = input.optString("fact").trim()
             if (fact.isEmpty()) return ToolResult("nothing to remember", true)
-            book.remember(fact)
+            diary.remember(fact)
             turn.remembered += fact
             return ToolResult("kept", false)
         }
-        if (book != null && name == "forget") {
-            return if (book.forget(input.optString("id")) != null) ToolResult("forgotten", false) else ToolResult("no such fact", true)
+        if (name == "forget") {
+            return if (diary.forget(input.optString("id")) != null) ToolResult("forgotten", false) else ToolResult("no such fact", true)
         }
-        phoneTools?.run(name, input)?.let { (result, action) ->
+        (phoneTools.run(name, input) ?: handsetTools.run(name, input))?.let { (result, action) ->
             action?.let(turn.actions::add)
             return result
         }
         val glasses = turn.glasses
         if (glasses != null) glasses.tools.find { it.short == name }?.let { return glasses.call(it.full, input) }
-        val tool = turn.box.find(name) ?: return ToolResult("unknown tool", true)
-        val (result, action) = hub?.call(tool, input, turn.photo) ?: return ToolResult("unavailable", true)
-        action?.let(turn.actions::add)
+        turn.box.find(name)?.let { tool ->
+            val (result, action) = hub.call(tool, input, turn.photo)
+            action?.let(turn.actions::add)
+            return result
+        }
+        val app = turn.appNames[name] ?: return ToolResult("unknown tool", true)
+        val result = app.run(input)
+        turn.actions += ToolAction(app.app, app.name, !result.isError)
         return result
     }
 
@@ -286,41 +401,51 @@ class Brain(
     private fun ExposedTool.help(): String =
         ("[${server.name}] " + (if (tool.title.isNotEmpty()) "${tool.title}. " else "") + tool.description).take(MAX_TOOL_HELP)
 
+    /** The camera actions the model may take: with the camera off, only a stop. */
+    private fun cameraTools(c: AssistantConfig) = CameraAction.entries.filter { c.vision || it == CameraAction.STOP_RECORDING }
+
+    /** Every tool [turn] offers the model, as name, help and input schema, in the order it sees them. */
+    private fun specs(c: AssistantConfig, turn: Turn): List<Triple<String, String, JSONObject>> = buildList {
+        add(Triple("remember", REMEMBER_HELP, schema("fact", FACT_HELP)))
+        add(Triple("forget", FORGET_HELP, schema("id", "The fact's id.")))
+        if (turn.canEnd) add(Triple(END_TOOL, END_HELP, NO_INPUT))
+        if (turn.capturePhoto != null) add(Triple(PHOTO_TOOL, PHOTO_HELP, NO_INPUT))
+        if (turn.cameraAction != null) cameraTools(c).forEach { add(Triple(it.tool, it.help, NO_INPUT)) }
+        addAll(phoneTools.tools)
+        addAll(handsetTools.tools)
+        turn.box.tools.forEach { add(Triple(it.name, it.help(), it.tool.schema)) }
+        turn.glasses?.tools?.forEach { add(Triple(it.short, it.help, it.schema)) }
+        // Apps' tools come last; one named like a tool above gets a "_" more, as two apps' tools do.
+        val taken = mapTo(HashSet()) { it.first }
+        turn.apps.forEach { app ->
+            val name = generateSequence(app.name) { it + "_" }.first(taken::add)
+            turn.appNames[name] = app
+            add(Triple(name, app.help, app.schema))
+        }
+    }
+
     private suspend fun claude(
         c: AssistantConfig, model: String, system: String, past: List<Exchange>, question: String, image: ByteArray?,
         tokens: Int, webSearch: Boolean, turn: Turn?,
     ): String {
-        val messages = JSONArray()
-        for (e in past) {
-            messages.put(JSONObject().put("role", "user").put("content", e.question))
-            messages.put(JSONObject().put("role", "assistant").put("content", e.told()))
-        }
+        val messages = JSONArray().putPast(past)
         val content = JSONArray()
         if (image != null) content.put(claudeImage(image))
         content.put(JSONObject().put("type", "text").put("text", question))
         messages.put(JSONObject().put("role", "user").put("content", content))
         val tools = JSONArray()
         if (webSearch) tools.put(JSONObject().put("type", "web_search_20250305").put("name", "web_search").put("max_uses", 2))
-        if (turn != null && book != null) {
-            tools.put(JSONObject().put("name", "remember").put("description", REMEMBER_HELP).put("input_schema", schema("fact", FACT_HELP)))
-            tools.put(JSONObject().put("name", "forget").put("description", FORGET_HELP).put("input_schema", schema("id", "The fact's id.")))
+        turn?.let { specs(c, it) }.orEmpty().forEach { (name, help, input) ->
+            tools.put(JSONObject().put("name", name).put("description", help).put("input_schema", input))
         }
-        if (turn?.canEnd == true) tools.put(JSONObject().put("name", END_TOOL).put("description", END_HELP).put("input_schema", NO_INPUT))
-        if (turn?.capturePhoto != null) tools.put(JSONObject().put("name", PHOTO_TOOL).put("description", PHOTO_HELP).put("input_schema", NO_INPUT))
-        if (turn?.cameraAction != null) CameraAction.entries.filter { c.vision || it == CameraAction.STOP_RECORDING }.forEach {
-            tools.put(JSONObject().put("name", it.tool).put("description", it.help).put("input_schema", NO_INPUT))
-        }
-        if (turn != null) phoneTools?.tools?.forEach { (name, help, input) -> tools.put(JSONObject().put("name", name).put("description", help).put("input_schema", input)) }
-        turn?.box?.tools?.forEach { t -> tools.put(JSONObject().put("name", t.name).put("description", t.help()).put("input_schema", t.tool.schema)) }
-        turn?.glasses?.tools?.forEach { t -> tools.put(JSONObject().put("name", t.short).put("description", t.help).put("input_schema", t.schema)) }
         var said = ""
         repeat(MAX_TOOL_ROUNDS) {
             // Current models think before they answer, and the thinking counts toward max_tokens.
             val body = JSONObject().put("model", model).put("max_tokens", tokens + THINKING_TOKENS).put("system", system).put("messages", messages)
             if (tools.length() > 0) body.put("tools", tools)
-            val answer = post("https://api.anthropic.com/v1/messages", mapOf("x-api-key" to c.apiKey, "anthropic-version" to "2023-06-01"), body)
+            val answer = post("$ANTHROPIC_API/messages", anthropicHeaders(c.apiKey), body)
             val blocks = answer.getJSONArray("content")
-            val list = (0 until blocks.length()).map { blocks.getJSONObject(it) }
+            val list = blocks.objects()
             // With web search the answer is split into several text blocks around the citations.
             val text = list.filter { it.optString("type") == "text" }.joinToString("") { it.getString("text") }
             if (text.isNotBlank()) said = text
@@ -347,33 +472,24 @@ class Brain(
 
     private suspend fun openAi(
         c: AssistantConfig, model: String, system: String, past: List<Exchange>, question: String, image: ByteArray?,
-        tokens: Int, turn: Turn?,
+        audio: ByteArray?, tokens: Int, turn: Turn?, searchTool: JSONObject? = null,
     ): String {
-        val messages = JSONArray().put(JSONObject().put("role", "system").put("content", system))
-        for (e in past) {
-            messages.put(JSONObject().put("role", "user").put("content", e.question))
-            messages.put(JSONObject().put("role", "assistant").put("content", e.told()))
-        }
-        val user: Any = if (image == null) question else JSONArray()
+        val messages = JSONArray().put(JSONObject().put("role", "system").put("content", system)).putPast(past)
+        val user: Any = if (image == null && audio == null) question else JSONArray()
             .put(JSONObject().put("type", "text").put("text", question))
-            .put(openAiImage(image))
+            .apply {
+                if (audio != null) put(openAiAudio(audio))
+                if (image != null) put(openAiImage(image))
+            }
         messages.put(JSONObject().put("role", "user").put("content", user))
         val headers = if (c.apiKey.isBlank()) emptyMap() else mapOf("Authorization" to "Bearer ${c.apiKey}")
-        val url = c.baseUrl.trimEnd('/') + "/chat/completions"
+        val url = c.api.trimEnd('/') + "/chat/completions"
         var tools: JSONArray? = JSONArray().apply {
-            if (turn != null && book != null) {
-                put(function("remember", REMEMBER_HELP, schema("fact", FACT_HELP)))
-                put(function("forget", FORGET_HELP, schema("id", "The fact's id.")))
-            }
-            if (turn?.canEnd == true) put(function(END_TOOL, END_HELP, NO_INPUT))
-            if (turn?.capturePhoto != null) put(function(PHOTO_TOOL, PHOTO_HELP, NO_INPUT))
-            if (turn?.cameraAction != null) CameraAction.entries.filter { c.vision || it == CameraAction.STOP_RECORDING }.forEach {
-                put(function(it.tool, it.help, NO_INPUT))
-            }
-            if (turn != null) phoneTools?.tools?.forEach { (name, help, input) -> put(function(name, help, input)) }
+            searchTool?.let(::put)
             // Some servers behind this API refuse a schema that names its own dialect.
-            turn?.box?.tools?.forEach { t -> put(function(t.name, t.help(), JSONObject(t.tool.schema.toString()).apply { remove("\$schema") })) }
-            turn?.glasses?.tools?.forEach { t -> put(function(t.short, t.help, t.schema)) }
+            turn?.let { specs(c, it) }.orEmpty().forEach { (name, help, input) ->
+                put(function(name, help, JSONObject(input.toString()).apply { remove("\$schema") }))
+            }
         }.takeIf { it.length() > 0 }
         var said = ""
         repeat(MAX_TOOL_ROUNDS) {
@@ -384,7 +500,8 @@ class Brain(
             } catch (error: IllegalStateException) {
                 // A server without tools refuses the field; then the conversation goes on without memory. The person's
                 // own tools are never dropped unseen: their refusal is the answer's error.
-                if (tools == null || turn?.box?.tools.orEmpty().isNotEmpty() || !TOOLS_REFUSED.containsMatchIn(error.message.orEmpty())) throw error
+                // With search on, a refusal may be the search's own: answer() asks again without it.
+                if (searchTool != null || tools == null || turn?.box?.tools.orEmpty().isNotEmpty() || !TOOLS_REFUSED.containsMatchIn(error.message.orEmpty())) throw error
                 tools = null
                 if (turn?.capturePhoto != null) messages.put(JSONObject().put("role", "system").put("content", NO_PHOTO))
                 if (turn?.cameraAction != null) messages.put(JSONObject().put("role", "system").put("content",
@@ -394,7 +511,8 @@ class Brain(
             }
             val choice = answer.getJSONArray("choices").getJSONObject(0)
             val message = choice.getJSONObject("message")
-            val text = message.optString("content").takeUnless { message.isNull("content") }.orEmpty().replace(THINKING, "")
+            val text = (message.optString("content").takeUnless { message.isNull("content") }.orEmpty()
+                .ifBlank { message.optJSONObject("audio")?.optString("transcript").orEmpty() }).replace(THINKING, "")
             check(text.isNotBlank() || choice.optString("finish_reason") != "length") { "the model used its whole answer thinking" }
             if (text.isNotBlank()) said = text
             val calls = message.optJSONArray("tool_calls")
@@ -402,8 +520,7 @@ class Brain(
             check(tools != null) { "the model requested a tool after tools were disabled" }
             messages.put(message)
             var photo: ByteArray? = null
-            for (i in 0 until calls.length()) {
-                val call = calls.getJSONObject(i)
+            for (call in calls.objects()) {
                 val fn = call.getJSONObject("function")
                 val input = runCatching { JSONObject(fn.optString("arguments")) }.getOrDefault(JSONObject())
                 val out = runTool(fn.getString("name"), input, turn)
@@ -419,130 +536,193 @@ class Brain(
         return said
     }
 
-
-    /** ChatGPT plan usage requires streamed, non-stored Responses requests, not Chat Completions.
-     * Tool calling is executed locally: hosted MCP is not available for this auth method.
+    /**
+     * The Responses API: OpenAI's and Grok's way to search the web, and the only way to the ChatGPT plan. Nothing is
+     * stored on the server, so each round carries the whole exchange, the model's own output items included.
      */
-    private suspend fun chatGptResponse(
-        model: String, system: String, past: List<Exchange>, question: String, image: ByteArray?, turn: Turn?,
-        webSearch: Boolean,
-    ): ChatGptCompletion {
-        val token = chatGpt?.accessToken() ?: error("Sign in with ChatGPT in Assistant settings")
-        var input = JSONArray()
+    private suspend fun responses(
+        c: AssistantConfig, model: String, system: String, past: List<Exchange>, question: String, image: ByteArray?,
+        audio: ByteArray?, tokens: Int, search: Boolean, turn: Turn?,
+    ): String {
+        val input = JSONArray()
         for (e in past) {
-            input.put(JSONObject().put("role", "user").put("content", e.question))
+            input.put(JSONObject().put("role", "user").put("content", e.asked()))
             input.put(JSONObject().put("role", "assistant").put("content", e.told()))
         }
-        val content = if (image == null) question else JSONArray()
-            .put(JSONObject().put("type", "input_text").put("text", question))
-            .put(JSONObject().put("type", "input_image").put("image_url",
-                "data:image/jpeg;base64," + Base64.encodeToString(image, Base64.NO_WRAP)))
-        input.put(JSONObject().put("role", "user").put("content", content))
-        val localTools = JSONArray()
-        fun add(name: String, description: String, schema: JSONObject) {
-            localTools.put(JSONObject().put("type", "function").put("name", name).put("description", description)
+        input.put(JSONObject().put("role", "user").put("content", inputContent(question, image, audio)))
+        val functions = turn?.let { specs(c, it) }.orEmpty().map { (name, help, schema) ->
+            JSONObject().put("type", "function").put("name", name).put("description", help)
                 .put("parameters", JSONObject(schema.toString()).apply { remove("\$schema") })
-                .put("strict", false))
         }
-        if (turn != null) {
-            if (book != null) {
-                add("remember", REMEMBER_HELP, schema("fact", FACT_HELP))
-                add("forget", FORGET_HELP, schema("id", "The fact's id."))
-            }
-            if (turn.canEnd) add(END_TOOL, END_HELP, NO_INPUT)
-            phoneTools?.tools?.forEach { (name, help, schema) -> add(name, help, schema) }
-            turn.box.tools.forEach { add(it.name, it.help(), it.tool.schema) }
+        // The plan takes functions grouped in a namespace; should it refuse that, they go as a plain list.
+        val plan = c.provider == Provider.CHATGPT
+        fun tools() = JSONArray().apply {
+            if (search) put(JSONObject().put("type", "web_search"))
+            if (functions.isEmpty()) return@apply
+            if (plan && PLAN_FLAT !in refused) {
+                put(JSONObject().put("type", "namespace").put("name", NAMESPACE).put("description", "Visor's tools on the glasses and the phone.")
+                    .put("tools", JSONArray(functions)))
+            } else functions.forEach(::put)
         }
+        fun body() = JSONObject().put("model", model).put("instructions", system).put("input", input).put("store", false)
+            .apply { tools().takeIf { it.length() > 0 }?.let { put("tools", it) } }
         var said = ""
-        val citations = LinkedHashMap<String, WebSource>()
-        var textOnlyRecovery = false
-        var hadToolCalls = false
-        val originalInput = JSONArray(input.toString())
-        var lastShape = "no response"
         repeat(MAX_TOOL_ROUNDS) {
-            val selectedModel = model.ifBlank { DEFAULT_CHATGPT_MODEL }
-            val request = JSONObject().put("model", selectedModel)
-                .put("instructions", system + if (textOnlyRecovery)
-                    " Give a direct, plain-text response to the user's last question. Do not invoke tools." else "")
-                .put("input", input).put("store", false).put("stream", true)
-            // Recovery must not execute hosted or local tools a second time.
-            if (!textOnlyRecovery) {
-                val tools = ChatGptWire.tools(localTools, webSearch)
-                if (tools.length() > 0) request.put("tools", tools)
+            val answer = try {
+                respond(c, body(), tokens)
+            } catch (error: IllegalStateException) {
+                if (!plan || PLAN_FLAT in refused || functions.isEmpty() || !NAMESPACE_REFUSED.containsMatchIn(error.message.orEmpty())) throw error
+                refused += PLAN_FLAT
+                respond(c, body(), tokens)
             }
-            // This model supports low reasoning effort, which favors short voice responses.
-            if (textOnlyRecovery && selectedModel == DEFAULT_CHATGPT_MODEL) {
-                request.put("reasoning", JSONObject().put("effort", "low"))
+            val items = answer.optJSONArray("output")?.objects().orEmpty()
+            val text = items.filter { it.optString("type") == "message" }
+                .flatMap { it.optJSONArray("content")?.objects().orEmpty() }
+                .filter { it.optString("type") == "output_text" }
+                .joinToString("") { it.optString("text") }.replace(THINKING, "")
+            if (text.isNotBlank()) said = text
+            val calls = items.filter { it.optString("type") == "function_call" }
+            check(said.isNotBlank() || calls.isNotEmpty() || answer.optString("status") != "incomplete") { "the model used its whole answer thinking" }
+            if (calls.isEmpty() || turn == null) return said
+            items.forEach(input::put)
+            var photo: ByteArray? = null
+            for (call in calls) {
+                // A function from the namespace may come back named with it.
+                val name = call.getString("name").removePrefix("$NAMESPACE.").removePrefix("${NAMESPACE}__")
+                val args = runCatching { JSONObject(call.optString("arguments")) }.getOrDefault(JSONObject())
+                val out = runTool(name, args, turn)
+                input.put(JSONObject().put("type", "function_call_output").put("call_id", call.getString("call_id")).put("output", out.text))
+                if (name == PHOTO_TOOL && !out.isError) photo = turn.photo
             }
-            val response = streamChatGpt(token, request)
-            lastShape = ChatGptWire.shape(response)
-            for (source in ChatGptWire.webSources(response)) citations.putIfAbsent(source.url, source)
-            val spoken = ChatGptWire.assistantText(response)
-            if (spoken.isNotBlank()) said = spoken
-            val output = response.optJSONArray("output") ?: error("ChatGPT did not return output")
-            var called = false
-            val pendingResults = JSONArray()
-            for (i in 0 until output.length()) {
-                val item = output.getJSONObject(i)
-                // Preserve assistant, reasoning, and tool call output items for stateless continuation.
-                input.put(item)
-                if (item.optString("type") == "function_call") {
-                    check(!textOnlyRecovery) { "ChatGPT returned an unexpected function call during text-only recovery" }
-                    if (turn == null) continue
-                    called = true
-                    hadToolCalls = true
-                    val args = runCatching { JSONObject(item.optString("arguments")) }.getOrDefault(JSONObject())
-                    val result = runTool(item.getString("name").removePrefix("visor."), args, turn)
-                    pendingResults.put(JSONObject().put("type", "function_call_output")
-                        .put("call_id", item.getString("call_id")).put("output", result.text))
-                }
-            }
-            if (!called) {
-                if (said.isNotBlank()) return ChatGptCompletion(said, citations.values.toList())
-                if (!textOnlyRecovery) {
-                    // Some completed Responses contain reasoning but no speech-ready message.
-                    // One tool-free retry avoids a vague "empty answer" without re-running actions.
-                    textOnlyRecovery = true
-                    if (!hadToolCalls) input = JSONArray(originalInput.toString())
-                    return@repeat
-                }
-                error("ChatGPT completed without answer text after a text-only retry ($lastShape)")
-            }
-            for (i in 0 until pendingResults.length()) input.put(pendingResults.getJSONObject(i))
+            photo?.let { input.put(JSONObject().put("role", "user").put("content", inputContent("The current view from the glasses.", it))) }
         }
-        error("ChatGPT exhausted tool rounds without a final answer ($lastShape)")
+        return said
     }
 
-    private suspend fun streamChatGpt(token: String, request: JSONObject): JSONObject =
-        suspendCancellableCoroutine { continuation ->
-            val http = URL("https://api.openai.com/v1/responses").openConnection() as HttpURLConnection
-            val clientRequestId = "visor-" + java.util.UUID.randomUUID().toString()
-            continuation.invokeOnCancellation { thread { http.disconnect() } }
-            try {
-                http.requestMethod = "POST"
-                http.connectTimeout = 5000
-                http.readTimeout = 55_000
-                http.doOutput = true
-                http.setRequestProperty("Authorization", "Bearer $token")
-                http.setRequestProperty("X-Client-Request-Id", clientRequestId)
-                http.setRequestProperty("Content-Type", "application/json")
-                http.setRequestProperty("Accept", "text/event-stream")
-                http.outputStream.use { it.write(request.toString().toByteArray()) }
-                val status = http.responseCode
-                if (status !in 200..299) {
-                    val detail = http.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
-                    val requestId = http.getHeaderField("x-request-id")
-                        ?: http.getHeaderField("openai-request-id")
-                    error(ChatGptWire.httpFailure(status, detail, requestId, request, clientRequestId))
-                }
-                val completed = http.inputStream.bufferedReader().useLines(ChatGptWire::completed)
-                continuation.resume(completed)
-            } catch (error: Exception) {
-                if (continuation.isActive) continuation.resumeWithException(error)
-            } finally {
-                http.disconnect()
-            }
+    /**
+     * One Responses API call, with a key or paid by the ChatGPT plan. A short think keeps a spoken answer quick, and
+     * its encrypted reasoning comes back for the next round; a model that does not reason refuses both, and is then
+     * asked without them.
+     */
+    private suspend fun respond(c: AssistantConfig, body: JSONObject, tokens: Int): JSONObject {
+        val plan = c.provider == Provider.CHATGPT
+        val url = c.api.trimEnd('/') + "/responses"
+        val key = (if (plan) "plan " else "$url ") + body.optString("model")
+        // The plan takes no length limit; it sets its own.
+        if (!plan) body.put("max_output_tokens", tokens + THINKING_TOKENS)
+        val call: suspend (JSONObject) -> JSONObject = if (plan) chatGpt::respond else { b -> post(url, bearerHeaders(c.apiKey), b) }
+        if (key in refused) return call(body)
+        return try {
+            call(reasoned(JSONObject(body.toString())))
+        } catch (error: IllegalStateException) {
+            if (!REASONING_REFUSED.containsMatchIn(error.message.orEmpty())) throw error
+            refused += key
+            call(body)
         }
+    }
+
+    private fun reasoned(body: JSONObject) = body
+        .put("reasoning", JSONObject().put("effort", "low"))
+        .put("include", JSONArray().put("reasoning.encrypted_content"))
+
+    /** Responses API content: the text, and the glasses' audio and photo when there are any. */
+    private fun inputContent(text: String, image: ByteArray?, audio: ByteArray? = null): JSONArray = JSONArray()
+        .put(JSONObject().put("type", "input_text").put("text", text))
+        .apply {
+            if (audio != null) put(openAiAudio(audio))
+            if (image != null) put(JSONObject().put("type", "input_image").put("image_url", "data:image/jpeg;base64," + Base64.encodeToString(image, Base64.NO_WRAP)))
+        }
+
+    /**
+     * Gemini's own API, the one with Google Search and native audio. Search and Visor's tools go together from Gemini 3,
+     * the model's turns going back exactly as they came, with their thought signatures; an older model refuses the pair,
+     * and answer() then asks without search.
+     */
+    private suspend fun gemini(
+        c: AssistantConfig, model: String, system: String, past: List<Exchange>, question: String, image: ByteArray?,
+        audio: ByteArray?, tokens: Int, search: Boolean, turn: Turn?,
+    ): String {
+        val id = model.removePrefix("models/")
+        val url = "$GEMINI_API/models/$id:generateContent"
+        val headers = mapOf("x-goog-api-key" to c.apiKey)
+        val contents = JSONArray()
+        for (e in past) {
+            contents.put(geminiTurn("user", JSONArray().put(JSONObject().put("text", e.asked()))))
+            contents.put(geminiTurn("model", JSONArray().put(JSONObject().put("text", e.told()))))
+        }
+        val first = JSONArray()
+        if (image != null) first.put(geminiImage(image))
+        if (audio != null) first.put(geminiAudio(audio))
+        contents.put(geminiTurn("user", first.put(JSONObject().put("text", question))))
+        val functions = JSONArray()
+        turn?.let { specs(c, it) }.orEmpty().forEach { (name, help, schema) ->
+            functions.put(JSONObject().put("name", name).put("description", help).apply { geminiSchema(schema)?.let { put("parameters", it) } })
+        }
+        val tools = JSONArray().apply {
+            if (search) put(JSONObject().put("googleSearch", JSONObject()))
+            if (functions.length() > 0) put(JSONObject().put("functionDeclarations", functions))
+        }
+        // Gemini 2 thinks as it sees fit; from Gemini 3 a level keeps a spoken answer quick.
+        val thinkingKey = "gemini $id"
+        val levels = !id.startsWith("gemini-2") && thinkingKey !in refused
+        var said = ""
+        repeat(MAX_TOOL_ROUNDS) {
+            val body = JSONObject()
+                .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", system))))
+                .put("contents", contents)
+                .put("generationConfig", JSONObject().put("maxOutputTokens", tokens + THINKING_TOKENS))
+            if (tools.length() > 0) body.put("tools", tools)
+            if (functions.length() > 0) {
+                body.put("toolConfig", JSONObject().apply {
+                    if (search) put("includeServerSideToolInvocations", true)
+                    put("functionCallingConfig", JSONObject().put("mode", "VALIDATED"))
+                })
+            }
+            val answer = if (!levels || thinkingKey in refused) post(url, headers, body) else try {
+                post(url, headers, JSONObject(body.toString()).apply {
+                    getJSONObject("generationConfig").put("thinkingConfig", JSONObject().put("thinkingLevel", "low"))
+                })
+            } catch (error: IllegalStateException) {
+                if (!REASONING_REFUSED.containsMatchIn(error.message.orEmpty())) throw error
+                refused += thinkingKey
+                post(url, headers, body)
+            }
+            val candidate = answer.optJSONArray("candidates")?.optJSONObject(0)
+                ?: error("the model gave no answer" + (answer.optJSONObject("promptFeedback")?.optString("blockReason")?.let { " ($it)" } ?: ""))
+            val content = candidate.optJSONObject("content") ?: JSONObject().put("role", "model").put("parts", JSONArray())
+            val parts = content.optJSONArray("parts")?.objects().orEmpty()
+            val text = parts.filter { it.has("text") && !it.optBoolean("thought") }.joinToString("") { it.getString("text") }
+            if (text.isNotBlank()) said = text
+            val calls = parts.mapNotNull { it.optJSONObject("functionCall") }
+            check(said.isNotBlank() || calls.isNotEmpty() || candidate.optString("finishReason") != "MAX_TOKENS") { "the model used its whole answer thinking" }
+            if (calls.isEmpty() || turn == null) return said
+            contents.put(content)
+            val results = JSONArray()
+            var photo: ByteArray? = null
+            for (call in calls) {
+                val name = call.getString("name")
+                val out = runTool(name, call.optJSONObject("args") ?: JSONObject(), turn)
+                val response = JSONObject().put("name", name).put("response", JSONObject().put(if (out.isError) "error" else "result", out.text))
+                call.optString("id").takeIf { it.isNotEmpty() }?.let { response.put("id", it) }
+                results.put(JSONObject().put("functionResponse", response))
+                if (name == PHOTO_TOOL && !out.isError) photo = turn.photo
+            }
+            photo?.let { results.put(geminiImage(it)) }
+            contents.put(geminiTurn("user", results))
+        }
+        return said
+    }
+
+    private fun geminiTurn(role: String, parts: JSONArray) = JSONObject().put("role", role).put("parts", parts)
+
+    private fun geminiImage(image: ByteArray) = JSONObject().put("inlineData",
+        JSONObject().put("mimeType", "image/jpeg").put("data", Base64.encodeToString(image, Base64.NO_WRAP)))
+
+    private fun geminiAudio(wav: ByteArray) = JSONObject().put("inlineData",
+        JSONObject().put("mimeType", "audio/wav").put("data", Base64.encodeToString(wav, Base64.NO_WRAP)))
+
+    /** What a server refused (a model's reasoning setting, the plan's namespaces), left out until Visor restarts. */
+    private val refused = java.util.Collections.synchronizedSet(HashSet<String>())
 
     /**
      * A reasoning model otherwise spends the whole answer thinking (LM Studio, llama.cpp), or refuses tools on this API
@@ -552,7 +732,7 @@ class Brain(
      */
     private suspend fun send(url: String, headers: Map<String, String>, body: JSONObject): JSONObject {
         val key = url + " " + body.optString("model")
-        val known = fields?.fields(key)
+        val known = store.fields(key)
         // Every OpenAI model takes max_completion_tokens.
         var f = known ?: Fields(reasoningOff = true, completionTokens = "api.openai.com" in url)
         while (true) {
@@ -563,11 +743,11 @@ class Brain(
                     f = f.copy(thinks = true)
                     continue
                 }
-                return answer.also { if (f != known) fields?.keep(key, f) }
+                return answer.also { if (f != known) store.keep(key, f) }
             } catch (error: IllegalStateException) {
                 val why = error.message.orEmpty()
                 f = when {
-                    // Not every server names the field: Google's answer is "Request contains an invalid argument" (#46).
+                    // Not every server names the field: Google answers "Request contains an invalid argument".
                     known == null && f.reasoningOff && ("reasoning" in why || "answered 400:" in why) -> f.copy(reasoningOff = false)
                     known == null && !f.completionTokens && "max_completion_tokens" in why -> f.copy(completionTokens = true)
                     else -> throw error
@@ -607,7 +787,7 @@ class Brain(
             val text = (if (code in 200..299) http.inputStream else http.errorStream)?.use { it.readBytes().decodeToString() }.orEmpty()
             if (code !in 200..299) {
                 val message = runCatching { JSONObject(text).getJSONObject("error").getString("message") }.getOrDefault(text.take(200))
-                error("the model answered $code: $message")
+                throw ModelRefused(code, message, refusalOf(code, text))
             }
             call.resume(JSONObject(text))
         } catch (error: Exception) {
@@ -625,7 +805,14 @@ class Brain(
         JSONObject().put("url", "data:image/jpeg;base64," + Base64.encodeToString(image, Base64.NO_WRAP)),
     )
 
+    private fun openAiAudio(wav: ByteArray): JSONObject = JSONObject().put("type", "input_audio").put("input_audio",
+        JSONObject().put("data", Base64.encodeToString(wav, Base64.NO_WRAP)).put("format", "wav"),
+    )
+
     private companion object {
+        const val AUDIO_PROMPT = " The wearer's spoken question is attached as audio from the glasses' microphone. It may " +
+            "begin with the wake phrase \"Hey Meta\"; ignore the wake phrase and answer what follows, in the language the wearer spoke."
+        const val AUDIO_TURN_TEXT = "Answer what the wearer says in this audio."
         val CAMERA_WORD_SPACES = Regex("[\\s\\p{Z}]+")
         val CAMERA_WAKE_PREFIX = Regex("^hey meta(?:, ?| )")
 
@@ -650,6 +837,74 @@ class Brain(
         /** Visor's note on past answers, should the model copy it into its own. */
         val VISOR_NOTE = Regex("""\s*\[Visor:[^\]]*]""")
         val TOOLS_REFUSED = Regex("tool|function", RegexOption.IGNORE_CASE)
+        // A request the server turned down as written, not a key, a limit or an outage.
+        val SEARCH_REFUSED = Regex("^the model answered (400|404|422):")
+        val REASONING_REFUSED = Regex("reasoning|encrypted|include|thinking", RegexOption.IGNORE_CASE)
+        val NAMESPACE_REFUSED = Regex("namespace", RegexOption.IGNORE_CASE)
+        const val NAMESPACE = "visor"
+        const val PLAN_FLAT = "plan flat tools"
+        const val GEMINI_API = "https://generativelanguage.googleapis.com/v1beta"
+
+        /** The search tool a server runs inside a Chat Completions request. */
+        fun chatSearch(provider: Provider): JSONObject? = when (provider.search) {
+            WebSearch.OPENROUTER -> JSONObject().put("type", "openrouter:web_search")
+            WebSearch.GROQ -> JSONObject().put("type", "browser_search")
+            else -> null
+        }
+
+        // A searched answer's citations: "([site](url))", "[1](url)", "[[1]](url)", then any link or address left.
+        private val CITED = Regex("""\s*\(\s*\[[^\]]*]\([^)]*\)\s*\)|\s*\[\[?\d+]?]\([^)]*\)""")
+        private val LINK = Regex("""\[([^\]]+)]\(https?://[^)]*\)""")
+        private val ADDRESS = Regex("""\s*\(?https?://[^\s)]+\)?""")
+
+        /** A searched answer as words to say: the sources it cites go, the words stay. */
+        fun spoken(text: String): String = text.replace(CITED, "").replace(LINK, "$1").replace(ADDRESS, "")
+            .replace(Regex("[ \\t]{2,}"), " ").replace(Regex(" +([.,;:!?])"), "$1")
+
+        private val GEMINI_KEYS = setOf(
+            "type", "format", "description", "nullable", "enum", "properties", "required", "items", "anyOf",
+            "minimum", "maximum", "minItems", "maxItems", "minLength", "maxLength", "pattern",
+        )
+
+        /**
+         * A tool's JSON Schema in the OpenAPI subset Gemini reads: unknown keywords go, a ["x", "null"] type becomes
+         * nullable x, a const an enum. Null for a tool without inputs, which Gemini wants with no parameters at all.
+         */
+        fun geminiSchema(schema: JSONObject, top: Boolean = true): JSONObject? {
+            val out = JSONObject()
+            val type = schema.opt("type")
+            if (type is JSONArray) {
+                val kinds = (0 until type.length()).map { type.optString(it) }
+                kinds.firstOrNull { it != "null" }?.let { out.put("type", it) }
+                if ("null" in kinds) out.put("nullable", true)
+            } else if (type is String) out.put("type", type)
+            if (schema.has("const")) out.put("enum", JSONArray().put(schema.get("const").toString()))
+            for (key in schema.keys()) {
+                if (key !in GEMINI_KEYS || key == "type") continue
+                val value = schema.get(key)
+                when (key) {
+                    "properties" -> {
+                        val props = JSONObject()
+                        (value as? JSONObject)?.let { p -> p.keys().forEach { name -> p.optJSONObject(name)?.let { geminiSchema(it, false) }?.let { props.put(name, it) } } }
+                        if (props.length() > 0) out.put("properties", props)
+                    }
+                    "items" -> (value as? JSONObject)?.let { geminiSchema(it, false) }?.let { out.put("items", it) }
+                    "anyOf" -> (value as? JSONArray)?.let { a -> JSONArray().apply { a.objects().forEach { geminiSchema(it, false)?.let(::put) } } }
+                        ?.takeIf { it.length() > 0 }?.let { out.put("anyOf", it) }
+                    // Gemini's enums are strings.
+                    "enum" -> (value as? JSONArray)?.let { a -> out.put("enum", JSONArray().apply { (0 until a.length()).forEach { put(a.get(it).toString()) } }) }
+                    else -> out.put(key, value)
+                }
+            }
+            val props = out.optJSONObject("properties")
+            out.optJSONArray("required")?.let { r ->
+                val kept = JSONArray().apply { (0 until r.length()).map { r.optString(it) }.filter { props?.has(it) == true }.forEach(::put) }
+                if (kept.length() > 0) out.put("required", kept) else out.remove("required")
+            }
+            if (top && props == null) return null
+            if (out.optString("type") == "object" && props == null) out.remove("required")
+            return out
+        }
         const val MAX_EXCHANGES = 12
         // A tool often looks something up, acts, then answers: room for a few of those.
         const val MAX_TOOL_ROUNDS = 6
@@ -657,8 +912,6 @@ class Brain(
         const val GLASSES_TOKENS = 400
         const val THINKING_TOKENS = 4_000
         const val PHONE_TOKENS = 900
-        const val DEFAULT_CLAUDE_MODEL = "claude-sonnet-5-5"
-        const val DEFAULT_CHATGPT_MODEL = "gpt-6.1-sol"
         const val SYSTEM_PROMPT =
             "You are the voice assistant in a pair of Meta smart glasses, run by the wearer's own app, Visor. " +
                 "Everything you write is spoken aloud through the glasses' speakers, so answer in one to three short, " +
