@@ -48,15 +48,7 @@ jobs:
             git restore --source="$old_head" --staged --worktree -- .github/workflows
             mkdir -p core/assistant/src/main/kotlin/com/macedonga/visor/core/assistant
             cp "$RUNNER_TEMP/LegacyChatGptMigration.kt" core/assistant/src/main/kotlin/com/macedonga/visor/core/assistant/LegacyChatGptMigration.kt
-            python3 - <<'PY'
-          from pathlib import Path
-          p = Path("core/assistant/src/main/kotlin/com/macedonga/visor/core/assistant/ChatGptPlan.kt")
-          s = p.read_text()
-          old = '    private val prefs = context.getSharedPreferences("chatgpt_plan", Context.MODE_PRIVATE)\n'
-          new = old + '    init { LegacyChatGptMigration.run(context, prefs, store) }\n'
-          assert s.count(old) == 1, "Expected upstream ChatGptPlan prefs anchor missing"
-          p.write_text(s.replace(old,new))
-          PY
+            python3 -c 'from pathlib import Path; p=Path("core/assistant/src/main/kotlin/com/macedonga/visor/core/assistant/ChatGptPlan.kt"); s=p.read_text(); needle="    private val prefs = context.getSharedPreferences(\\\"chatgpt_plan\\\", Context.MODE_PRIVATE)"; assert s.count(needle)==1; p.write_text(s.replace(needle, needle+"\\n    init { LegacyChatGptMigration.run(context, prefs, store) }"))'
             git add -A
             test -z "$(git diff --cached --name-only -- '.github/workflows/**')"
             git commit -m "Sync macedonga Visor 3.5.1 and migrate legacy ChatGPT account"
