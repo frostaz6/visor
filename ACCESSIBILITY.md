@@ -24,12 +24,12 @@ Visor should work for everyone who wears Meta glasses, including people who use 
 - With "Remove animations" on, the 3D glasses, their light, the Live view's glow and the stage on the hearing and wake word screens hold still, and the glasses no longer follow the phone's tilt. Compose stops its own animations.
 - At large font sizes, labels wrap instead of being cut off, the numbers on Home shrink to fit, and the quick tiles in Settings grow.
 - All text is sized in `sp` and follows the phone's font size.
-- The app is in English, Italian and Russian.
+- The app is in English, Chinese, Italian, Korean, Russian, Spanish and Vietnamese, and follows the language picked in Settings or the phone's.
 
 ## Known limitations
 
 - The changes above come from the code. A full pass with TalkBack on a phone has not been done yet.
-- With "Remove animations" on, the pairing steps in setup still move: the animation shows where the button and the light are on the glasses. The same steps are written next to it.
+- With "Remove animations" or Reduce Motion on, the pairing steps in setup do not play: the glasses stand at the step shown, and a tap on a written step turns them to it.
 - Setup shows Meta's login screens, which Visor draws from Meta's own layout. They have not been tried with TalkBack.
 - There is only a dark theme, and no high-contrast option.
 
@@ -37,6 +37,7 @@ Visor should work for everyone who wears Meta glasses, including people who use 
 
 - Android 12 or later, on a phone.
 - TalkBack, the phone's font size and its display size. Visor follows all three.
+- An iPhone with iOS 17 or later: VoiceOver, Larger Text, Reduce Motion and the dark appearance. VoiceOver's scrub gesture goes back. Not yet tried on a device.
 - Not tried: Switch Access, Voice Access, Select to Speak, external keyboards and braille displays. Reports about them are welcome.
 
 ## Contributor requirements

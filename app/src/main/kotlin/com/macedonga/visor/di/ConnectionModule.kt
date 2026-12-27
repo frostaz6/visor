@@ -56,6 +56,7 @@ import com.macedonga.visor.core.identity.IdentityStore
 import com.macedonga.visor.core.identity.KeystoreSealer
 import com.macedonga.visor.core.media.AirshipReceiver
 import com.macedonga.visor.core.media.Albums
+import com.macedonga.visor.core.media.AndroidLiveStream
 import com.macedonga.visor.core.media.GlassesConfig
 import com.macedonga.visor.core.media.LiveOutputs
 import com.macedonga.visor.core.media.LiveSettingsStore
@@ -77,6 +78,7 @@ import com.macedonga.visor.core.transport.FileWireLog
 import com.macedonga.visor.core.transport.LeKeeper
 import com.macedonga.visor.core.transport.LinkMeter
 import com.macedonga.visor.language.PROCESSING_TIMEOUT
+import com.macedonga.visor.link.DesktopDoor
 import com.macedonga.visor.metaai.AssistantCamera
 import com.macedonga.visor.notify.GlassesNotification
 import com.macedonga.visor.notify.NotifyIcons
@@ -280,8 +282,10 @@ object ConnectionModule {
         kitTools: KitTools,
         chatGpt: ChatGptPlan,
         line: PhoneLine,
+        computers: dagger.Lazy<DesktopDoor>,
     ): Assistant = Assistant(
-        context, connection, Voice(context), Brain(config, diary, hub, phone, kitTools, chatGpt, line), config, airship, diary,
+        context, connection, Voice(context),
+        Brain(config, diary, hub, phone, kitTools, chatGpt, line) { computers.get().note(kitTools.computers()) }, config, airship, diary,
         liveSession = live.wifiSession,
         liveFrame = live::frameNow,
         camera = camera,
@@ -311,7 +315,7 @@ object ConnectionModule {
         meter: LinkMeter,
         outputs: LiveOutputs,
         networks: GlassesWifi,
-    ): LiveStream = LiveStream(context, connection, receiver, store, hosts, meter, outputs, networks)
+    ): LiveStream = AndroidLiveStream(context, connection, receiver, store, hosts, meter, outputs, networks)
 
     @Provides
     @Singleton
@@ -348,7 +352,7 @@ object ConnectionModule {
         connection: GlassesConnection,
         airship: AirshipReceiver,
         media: MediaImport,
-    ): GlassesConfig = GlassesConfig(context, connection, airship, media)
+    ): GlassesConfig = GlassesConfig(File(context.filesDir, "mobileconfig"), connection, airship, media)
 
     @Provides
     @Singleton

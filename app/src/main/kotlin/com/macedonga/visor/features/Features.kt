@@ -32,32 +32,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-/** Where a feature stands, from what the glasses last said. */
-enum class Standing {
-    /** Visor has not read the glasses' configuration yet, so it cannot tell. */
-    UNKNOWN,
-    OFF,
-
-    /** Some of its switches are on, not all. */
-    PARTLY,
-
-    /** Being written. */
-    SENDING,
-
-    /** Sent; the glasses' configuration is being read to see whether they kept it. */
-    CHECKING,
-
-    /** Sent, with no reading since to say whether it landed. */
-    UNCONFIRMED,
-
-    /** The glasses kept their old values. */
-    REFUSED,
-    ON,
-
-    /** The glasses hold no configuration Visor can read, so this switch is not theirs to change. */
-    UNAVAILABLE,
-}
-
 /** What went wrong last: a table that did not go out, or a read the glasses did not answer. */
 enum class FeatureProblem { NOT_READ, NOT_SENT }
 
@@ -157,8 +131,8 @@ class Features @Inject constructor(
             val device = connection.state.map { parseBuild(it.info?.build)?.device }.distinctUntilChanged()
             combine(config.state, settings.state, queued, marks, device) { c, s, q, m, d ->
                 FeaturesState(
-                    standings = Feature.entries.associateWith { standing(it.gatesFor(d), c, s, q, m, it in m.refused) },
-                    wanted = Feature.entries.associateWith { wants(it.gatesFor(d), c, s, q) },
+                    standings = Feature.entries.associateWith { standing(it.gatesFor(d, c.params.keys), c, s, q, m, it in m.refused) },
+                    wanted = Feature.entries.associateWith { wants(it.gatesFor(d, c.params.keys), c, s, q) },
                     busy = c.busy != null || m.checking,
                     configRead = c.params.isNotEmpty(),
                     restart = m.restart,
@@ -177,7 +151,7 @@ class Features @Inject constructor(
     /** Turn [feature] on or off. False when the glasses are not there to take it. */
     fun set(feature: Feature, on: Boolean): Boolean {
         if (!ready) return false
-        val gates = feature.gatesFor(parseBuild(connection.state.value.info?.build)?.device)
+        val gates = feature.gatesFor(parseBuild(connection.state.value.info?.build)?.device, config.state.value.params.keys)
         if (gates.any { it is Gate.Config } && config.state.value.params.isEmpty()) return false
         problem.value = null
         refused.update { it - feature }
@@ -368,9 +342,6 @@ class Features @Inject constructor(
         const val RESTART_BOOT = "restart_boot"
     }
 }
-
-/** The touchpad's tap and hold setting. */
-internal const val HOLD_KEY = "tap_and_hold_mapping"
 
 /** A value as the glasses report it against the one a feature wants: 1 and 1L, "true" and true. */
 internal fun matches(have: Any, want: Any): Boolean = when (want) {

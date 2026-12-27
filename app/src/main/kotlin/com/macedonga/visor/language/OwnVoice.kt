@@ -25,7 +25,9 @@ const val PROCESSING_TIMEOUT = "assistant_on_sn.default_processing_timeout_s"
 
 private const val CAPTION_VOICE = "live_caption_voice_id"
 
-/** Keeps the answer timeout chosen in the app and, for answers in the glasses' own voice, Meta's session flag off. */
+/**
+ * Keeps the answer timeout chosen in the app and, for answers in the glasses' own voice, Meta's session flag off.
+ */
 fun keepAssistantConfig(
     scope: CoroutineScope,
     connection: GlassesConnection,
@@ -42,8 +44,8 @@ fun keepAssistantConfig(
             settings.state.map { isPhoneVoice(settings.value(VOICE_KEY)) }.distinctUntilChanged(),
         ) { ready, wanted, partner ->
             Triple(wanted.first, wanted.second && !partner, wanted.third).takeIf { ready }
-        }.collectLatest { wanted ->
-            val (enabled, own, wait) = wanted ?: return@collectLatest
+        }.collectLatest { now ->
+            val (enabled, own, wait) = now ?: return@collectLatest
             if (!(enabled || own)) return@collectLatest
             // Let the link settle first.
             delay(SETTLE_MS)

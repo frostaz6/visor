@@ -420,7 +420,7 @@
     <string name="flags_read">从眼镜读取</string>
     <string name="flags_last_read">上次读取</string>
     <string name="flags_busy_reading">正在从眼镜读取…</string>
-    <string name="flags_all">全部标志</string>
+    <string name="flags_busy_reading_full">正在从眼镜读取。眼镜会发送完整的问题报告，通过蓝牙大约需要 10 分钟。</string>
     <string name="flags_search">按名称搜索</string>
     <plurals name="flags_more">
         <item quantity="other">还有 %d 项</item>
@@ -429,6 +429,14 @@
     <string name="flags_send">发送到眼镜</string>
     <string name="flags_discard">放弃</string>
     <string name="flags_restore">恢复原始值</string>
+    <string name="flags_set">设置</string>
+    <string name="flags_original">原始值</string>
+    <string name="flags_restore_original">恢复原始值</string>
+    <string name="flags_changed">已更改</string>
+    <string name="flags_not_whole">不是整数</string>
+    <string name="flags_out_of_range">超出范围</string>
+    <string name="flags_not_number">不是数字</string>
+    <string name="flags_change">%1$s → %2$s</string>
     <string name="flags_note_not_read">眼镜未发送配置。</string>
     <string name="flags_note_sent">已发送。重启眼镜后生效。</string>
     <string name="flags_note_resent">丢失的值已重新发送。重启眼镜后生效。</string>
@@ -632,6 +640,7 @@
     <string name="ai_chatgpt_not_eligible">ChatGPT 没有与 Visor 共享你的套餐。请在 ChatGPT 设置的使用情况中允许 Visor 使用你的套餐，然后再试。</string>
     <string name="ai_chatgpt_expired">已退出登录：请重新登录</string>
     <string name="ai_chatgpt_failed">登录失败：%1$s</string>
+    <string name="ai_chatgpt_other_sub">ChatGPT 页面显示错误时，或需要切换账号或工作空间时使用</string>
     <string name="ai_web_unavailable">此模型无法搜索网页</string>
     <string name="ai_audio_unavailable">此模型不支持音频输入</string>
     <string name="ai_key_checking">正在向服务商验证…</string>
@@ -730,6 +739,7 @@
     <string name="access_calendar_why">让 Meta AI 能告诉你日历上的安排。</string>
     <string name="access_location_always">始终允许位置信息</string>
     <string name="access_location_always_why">这样即使关闭 Visor 也会记录地点。请选择“始终允许”。</string>
+    <string name="access_location_always_why_iphone">这样即使关闭 Visor 也会记录地点。请选择“始终”。</string>
     <string name="access_wifi">附近的 Wi-Fi</string>
     <string name="access_wifi_why">用于通过 Wi-Fi Direct 导入和显示实时画面。</string>
     <string name="access_companion">配套设备</string>
@@ -817,6 +827,7 @@
     <string name="backup_keys_warn_title">包含密钥与账号？</string>
     <string name="backup_keys_warn_intro">此备份将使用您设置的密码短语加密，并包含以下内容：</string>
     <string name="backup_keys_warn_items">眼镜、Neural Band 和工具包私钥\nMeta 登录会话\nAI 与 Live AI API 密钥、云端语音密钥与 ChatGPT 登录\nMCP 集成凭据与 OAuth 令牌\nRTMP 推流密钥、实时视图 Wi-Fi 密码、Spotify 凭据与开发者 / VDK 令牌</string>
+    <string name="backup_keys_warn_iphone">眼镜、Neural Band 和工具包私钥\nMeta 登录会话\nAI 与 Live AI API 密钥、云端语音密钥与 ChatGPT 登录\nMCP 集成凭据与 OAuth 令牌\nRTMP 推流密钥</string>
     <string name="backup_keys_warn_risk">任何同时持有文件和密码短语的人都可以控制您的眼镜并使用这些账号。请妥善保管文件，迁移到新手机后将其删除。</string>
     <string name="backup_keys_warn_confirm">包含密钥</string>
     <string name="backup_encrypt_title">加密备份</string>
@@ -848,6 +859,7 @@
     <string name="about_report">报告问题</string>
     <string name="about_discuss">发起讨论</string>
     <string name="about_star">点亮星标</string>
+    <string name="about_privacy">隐私政策</string>
     <string name="star_title">喜欢 Visor 吗？</string>
     <string name="star_ok">在 GitHub 上点 Star</string>
     <string name="star_no">稍后</string>
@@ -864,6 +876,7 @@
     <string name="event_log_empty">暂无任何记录。</string>
     <string name="event_log_bug_report">从眼镜获取问题报告</string>
     <string name="bug_report_asked">错误报告将保存到 Download/Visor</string>
+    <string name="bug_report_asked_share">错误报告正在传输，收到后将打开共享面板。</string>
     <string name="onboard_begin">开始</string>
     <string name="onboard_restore">从备份恢复</string>
     <string name="onboard_access_title">Visor 需要的权限</string>
@@ -891,6 +904,8 @@
     <string name="onboard_paired_here">已与本手机配对</string>
     <string name="onboard_set_up_here">在本手机上设置</string>
     <string name="onboard_not_pairing">未进入配对模式</string>
+    <string name="onboard_not_pairing_body">眼镜可能会拒绝这部手机。折起两侧镜腿，长按拍摄按钮 5 秒，直到内侧指示灯闪烁蓝光。</string>
+    <string name="onboard_try_anyway">仍然尝试</string>
     <string name="onboard_bluetooth_off">蓝牙已关闭。</string>
     <string name="onboard_turn_on">开启</string>
     <string name="onboard_linking_title">正在配对</string>
@@ -906,6 +921,22 @@
     <string name="onboard_choose_again">重新选择</string>
     <string name="onboard_bond_refused">配对被拒绝。请让眼镜重新进入配对模式。</string>
     <string name="onboard_bond_no_answer">眼镜没有响应配对。</string>
+    <string name="onboard_confirm_iphone">如果 iPhone 弹出配对请求，请轻点“配对”。不会显示配对码。</string>
+    <string name="onboard_bond_unanswered">配对请求没有得到回应。</string>
+    <string name="switches_title">通知、信息和通讯录</string>
+    <string name="switches_open">在“设置”中打开“蓝牙”。</string>
+    <string name="switches_find">轻点眼镜旁边的 ⓘ。</string>
+    <string name="switches_on">打开“显示通知”和“同步通讯录”。</string>
+    <string name="switches_on_display">打开“显示通知”、“同步通讯录”和“共享系统通知”。</string>
+    <string name="switches_settings">打开设置</string>
+    <string name="switch_texts">显示通知</string>
+    <string name="switch_contacts">同步通讯录</string>
+    <string name="switch_notifications">共享系统通知</string>
+    <string name="profile_connected">已连接</string>
+    <string name="profile_connecting">连接中…</string>
+    <string name="profile_off">未连接</string>
+    <string name="forget_phone_title">在 iPhone 上也忽略它们</string>
+    <string name="forget_phone_text">在“设置”中打开“蓝牙”，轻点眼镜旁边的 ⓘ，然后轻点“忽略此设备”。</string>
     <string name="onboard_step_meta">正在请求 Meta</string>
     <string name="onboard_step_connect">正在连接眼镜</string>
     <string name="onboard_step_finish">正在将本手机保存到眼镜</string>
@@ -1244,4 +1275,6 @@
     <string name="toolkit_ready_sub">现在应用可以使用眼镜的屏幕和动作了。</string>
     <string name="app_language">应用语言</string>
     <string name="app_language_system">手机语言</string>
+    <string name="a11y_video_position">播放位置</string>
+    <string name="a11y_time_of">%1$s，共 %2$s</string>
 </resources>

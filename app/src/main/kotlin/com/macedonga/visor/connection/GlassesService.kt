@@ -54,6 +54,7 @@ import com.macedonga.visor.outside.Outside
 import com.macedonga.visor.settings.KeepOnGlasses
 import com.macedonga.visor.settings.PhoneSteady
 import com.macedonga.visor.settings.keepCustomWakePhrase
+import com.macedonga.visor.settings.keepHeyMeta
 import com.macedonga.visor.settings.keepMuseWithWakeWord
 import com.macedonga.visor.ui.allows
 import dagger.hilt.android.AndroidEntryPoint
@@ -206,6 +207,10 @@ class GlassesService : Service() {
             developer.keep(scope)
             keepCameraInLine(scope, glassesSettings, assistantConfig, log)
             keepMuseWithWakeWord(scope, glassesSettings, log)
+            keepHeyMeta(
+                scope, connection, glassesSettings, assistantConfig, getSharedPreferences("hey_meta", MODE_PRIVATE),
+                flag = { glassesConfig.state.value.values[it] }, note = { log.add("Hey Meta: $it") },
+            )
             keepCustomWakePhrase(scope, this, connection, assistant)
             keepFocusOnWear(scope, connection, features, hearing, log)
             keepLandscape(scope, connection, glassesSettings, glassesConfig, log)

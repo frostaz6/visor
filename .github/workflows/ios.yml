@@ -1,0 +1,173 @@
+# Builds the iPhone app as an IPA for people who sign it themselves. release.yml calls it for a version tag and adds the
+# IPA, its checksum and its .ipa.json to the release, next to the other platforms.
+# Run it by hand to try the build; nothing is published.
+#
+# The IPA is signed ad hoc only, to carry its entitlement: AltStore, SideStore or Sideloadly sign it again with the
+# Apple account of whoever installs it.
+# visor-site reads the releases with an IPA, and the .ipa.json next to each, to write visor.macedonga.com/altstore.json.
+#
+# Secrets: Meta's app tokens VISOR_META_HW_TOKEN, VISOR_META_AR_TOKEN and VISOR_META_FRL_TOKEN (README, Build from source).
+name: iPhone
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "The version, without the v"
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build, without the v (for example 0.2.0)"
+        required: true
+
+permissions:
+  contents: read
+  # Build provenance for the IPA.
+  id-token: write
+  attestations: write
+
+jobs:
+  ipa:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Work out the version
+        id: version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if ! [[ "$VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "error: '$VERSION' is not a version like 1.2.3 or 1.2.3-beta.1" >&2
+            exit 1
+          fi
+          if (( BASH_REMATCH[2] > 99 || BASH_REMATCH[3] > 99 )); then
+            echo "error: minor and patch must be under 100" >&2
+            exit 1
+          fi
+          # 1.2.3 -> 10203, the build number, as the APK's version code.
+          build=$(( BASH_REMATCH[1] * 10000 + BASH_REMATCH[2] * 100 + BASH_REMATCH[3] ))
+          {
+            echo "name=$VERSION"
+            echo "build=$build"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          # Azul's build: Adoptium's API, which a Mac runner without Java 21 downloads Temurin from, was offline on
+          # 2026-12-24.
+          distribution: zulu
+          java-version: 21
+
+      # Gradle configures the Android modules too, so it needs the SDK.
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: platform-tools platforms;android-37.0
+          log-accepted-android-sdk-licenses: false
+
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-read-only: true
+
+      # The kit's multiplatform modules, from source until its next release carries them.
+      - name: Get the VDK
+        run: git clone --quiet https://github.com/macedonga/visor-kit.git ../visor-kit && git -C ../visor-kit checkout --quiet --detach 3a67b3b5a460926736e56256f04f4404f5036767
+
+      # The release link of VisorCore runs out of the repo's 4 GB heap here. The user's gradle.properties wins over
+      # the project's.
+      - name: Give Gradle more memory
+        run: echo "org.gradle.jvmargs=-Xmx6g -XX:+UseParallelGC -Dfile.encoding=UTF-8" >> ~/.gradle/gradle.properties
+
+      - name: Check the secrets
+        env:
+          META_HW_TOKEN: ${{ secrets.VISOR_META_HW_TOKEN }}
+          META_AR_TOKEN: ${{ secrets.VISOR_META_AR_TOKEN }}
+          META_FRL_TOKEN: ${{ secrets.VISOR_META_FRL_TOKEN }}
+        run: |
+          for secret in META_HW_TOKEN META_AR_TOKEN META_FRL_TOKEN; do
+            if [ -z "${!secret}" ]; then
+              echo "error: the VISOR_$secret secret is not set" >&2
+              exit 1
+            fi
+          done
+
+      - name: Generate the Xcode project
+        run: brew install xcodegen && xcodegen --spec iosApp/project.yml
+
+      # Xcode's VisorCore phase runs Gradle, which reads the tokens from this environment.
+      - name: Build the iPhone app
+        env:
+          NAME: ${{ steps.version.outputs.name }}
+          BUILD: ${{ steps.version.outputs.build }}
+          VISOR_META_HW_TOKEN: ${{ secrets.VISOR_META_HW_TOKEN }}
+          VISOR_META_AR_TOKEN: ${{ secrets.VISOR_META_AR_TOKEN }}
+          VISOR_META_FRL_TOKEN: ${{ secrets.VISOR_META_FRL_TOKEN }}
+        run: >
+          xcodebuild -project iosApp/Visor.xcodeproj -scheme Visor -configuration Release
+          -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/ios"
+          MARKETING_VERSION="$NAME" CURRENT_PROJECT_VERSION="$BUILD" CODE_SIGNING_ALLOWED=NO build
+
+      - name: Check the app, sign it ad hoc and pack the IPA
+        env:
+          NAME: ${{ steps.version.outputs.name }}
+          BUILD: ${{ steps.version.outputs.build }}
+        run: |
+          app="$RUNNER_TEMP/ios/Build/Products/Release-iphoneos/Visor.app"
+          plist="$app/Info.plist"
+          read_plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$plist"; }
+
+          if [ "$(read_plist CFBundleShortVersionString)" != "$NAME" ] || [ "$(read_plist CFBundleVersion)" != "$BUILD" ]; then
+            echo "error: the app says $(read_plist CFBundleShortVersionString) ($(read_plist CFBundleVersion)), not $NAME ($BUILD)" >&2
+            exit 1
+          fi
+          if [ "$(lipo -archs "$app/Visor")" != "arm64" ]; then
+            echo "error: the app is built for $(lipo -archs "$app/Visor"), not for arm64 alone" >&2
+            exit 1
+          fi
+          # An empty token here means the environment did not reach Gradle: the app would build and never log in.
+          tokens=core/identity/build/generated/buildConfig/com/macedonga/visor/core/identity/BuildConfig.kt
+          if ! [ -f "$tokens" ] || grep -q 'String = ""' "$tokens"; then
+            echo "error: the app was built without one of Meta's tokens" >&2
+            exit 1
+          fi
+
+          # The tools read the app's entitlements from its signature, and ask the person's account for each; a free
+          # account's signature leaves Hotspot Configuration out, and the import then joins the glasses as before.
+          ents=iosApp/Visor/Visor.entitlements
+          find "$app" -mindepth 1 \( -name '*.framework' -o -name '*.dylib' \) -prune | while read -r nested; do codesign --force --sign - "$nested"; done
+          codesign --force --sign - --entitlements "$ents" "$app"
+          if ! codesign -d --entitlements - "$app" 2>/dev/null | grep -q com.apple.developer.networking.HotspotConfiguration; then
+            echo "error: the app's signature carries no Hotspot Configuration entitlement" >&2
+            exit 1
+          fi
+
+          mkdir -p dist/Payload
+          cp -R "$app" dist/Payload/
+          (cd dist && zip -qry "visor-$NAME.ipa" Payload && rm -rf Payload)
+          (cd dist && shasum -a 256 "visor-$NAME.ipa" > "visor-$NAME.ipa.sha256")
+
+          # What AltStore and SideStore check an IPA against: its two versions, its entitlements and every permission
+          # text. SideStore refuses an app with one its source does not list.
+          jq -n \
+            --arg version "$NAME" --arg build "$BUILD" --arg min "$(read_plist MinimumOSVersion)" \
+            --argjson size "$(stat -f %z "dist/visor-$NAME.ipa")" \
+            --arg sha256 "$(cut -d ' ' -f 1 "dist/visor-$NAME.ipa.sha256")" \
+            --argjson entitlements "$(plutil -convert json -o - "$ents" | jq -c keys)" \
+            --argjson privacy "$(plutil -convert json -o - "$plist" | jq 'with_entries(select(.key | endswith("UsageDescription")))')" \
+            '{version: $version, buildVersion: $build, minOSVersion: $min, size: $size, sha256: $sha256, entitlements: $entitlements, privacy: $privacy}' \
+            > "dist/visor-$NAME.ipa.json"
+          cat "dist/visor-$NAME.ipa.json"
+
+      # Ties the IPA to this workflow and commit: gh attestation verify visor-1.2.3.ipa -R macedonga/visor
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/visor-*.ipa
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: visor-ios
+          path: dist/visor-*.ipa*
+          retention-days: 7

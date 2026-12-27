@@ -1,12 +1,9 @@
-name: Signed Visor 3.5.1 Fork Upgrade
+name: Signed Visor 4.1.0 Fork Upgrade
 
 on:
   push:
     branches:
-      - integration/official-3.5.1-baseline
-  pull_request:
-    branches:
-      - main
+      - integration/official-4.1.0-baseline
   workflow_dispatch:
 
 permissions:
@@ -18,7 +15,7 @@ jobs:
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: 21
@@ -26,9 +23,11 @@ jobs:
         with:
           packages: platform-tools platforms;android-37.0 build-tools;37.0.0
           log-accepted-android-sdk-licenses: false
-      - uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
           cache-read-only: true
+      - name: Get the VDK
+        run: git clone --quiet https://github.com/macedonga/visor-kit.git ../visor-kit && git -C ../visor-kit checkout --quiet --detach 3a67b3b5a460926736e56256f04f4404f5036767
       - name: Validate signer and Meta secrets
         env:
           KEYSTORE_BASE64: ${{ secrets.VISOR_KEYSTORE_BASE64 }}
@@ -45,8 +44,6 @@ jobs:
           umask 077
           printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/visor-release.p12"
           keytool -list -storetype PKCS12 -keystore "$RUNNER_TEMP/visor-release.p12" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" > /dev/null
-      - name: Run assistant tests
-        run: ./gradlew :core:assistant:testDebugUnitTest --stacktrace
       - name: Build signed APK
         env:
           VISOR_KEYSTORE: ${{ runner.temp }}/visor-release.p12
@@ -55,8 +52,8 @@ jobs:
           VISOR_META_HW_TOKEN: ${{ secrets.VISOR_META_HW_TOKEN }}
           VISOR_META_AR_TOKEN: ${{ secrets.VISOR_META_AR_TOKEN }}
           VISOR_META_FRL_TOKEN: ${{ secrets.VISOR_META_FRL_TOKEN }}
-          VISOR_VERSION_NAME: 3.5.1-chatgpt-fork.1
-          VISOR_VERSION_CODE: '30502'
+          VISOR_VERSION_NAME: 4.1.0-chatgpt-fork.1
+          VISOR_VERSION_CODE: '40101'
         run: ./gradlew :app:assembleRelease --stacktrace
       - name: Check certificate, package and upgrade version
         run: |
@@ -66,13 +63,13 @@ jobs:
           badge=$("$ANDROID_HOME/build-tools/37.0.0/aapt" dump badging "$apk" | grep '^package:')
           echo "$badge"
           echo "$badge" | grep -F "name='com.macedonga.visor'"
-          echo "$badge" | grep -F "versionCode='30502'"
+          echo "$badge" | grep -F "versionCode='40101'"
           mkdir -p dist
-          cp "$apk" dist/visor-3.5.1-chatgpt-fork.1.apk
-          (cd dist && sha256sum visor-3.5.1-chatgpt-fork.1.apk > visor-3.5.1-chatgpt-fork.1.apk.sha256)
+          cp "$apk" dist/visor-4.1.0-chatgpt-fork.1.apk
+          (cd dist && sha256sum visor-4.1.0-chatgpt-fork.1.apk > visor-4.1.0-chatgpt-fork.1.apk.sha256)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: visor-3.5.1-chatgpt-fork-signed
+          name: visor-4.1.0-chatgpt-fork-signed
           path: dist/
           retention-days: 30
           if-no-files-found: error

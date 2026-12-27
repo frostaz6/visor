@@ -447,7 +447,7 @@
     <string name="flags_read">Считать с очков</string>
     <string name="flags_last_read">Последнее чтение</string>
     <string name="flags_busy_reading">Чтение с очков…</string>
-    <string name="flags_all">Все флаги</string>
+    <string name="flags_busy_reading_full">Чтение с очков. Они отправляют полный отчёт об ошибке, по Bluetooth это занимает около 10 минут.</string>
     <string name="flags_search">Поиск по имени</string>
     <plurals name="flags_more">
         <item quantity="one">Ещё %d</item>
@@ -459,6 +459,14 @@
     <string name="flags_send">Отправить на очки</string>
     <string name="flags_discard">Отменить</string>
     <string name="flags_restore">Вернуть исходные значения</string>
+    <string name="flags_set">Задать</string>
+    <string name="flags_original">Исходное</string>
+    <string name="flags_restore_original">Вернуть исходное</string>
+    <string name="flags_changed">Изменённые</string>
+    <string name="flags_not_whole">Не целое число</string>
+    <string name="flags_out_of_range">Вне диапазона</string>
+    <string name="flags_not_number">Не число</string>
+    <string name="flags_change">%1$s → %2$s</string>
     <string name="flags_note_not_read">Очки не прислали конфигурацию.</string>
     <string name="flags_note_sent">Отправлено. Перезапустите очки, чтобы применить.</string>
     <string name="flags_note_resent">Потерянные значения отправлены снова. Перезапустите очки, чтобы применить.</string>
@@ -676,6 +684,7 @@
     <string name="ai_chatgpt_not_eligible">ChatGPT не делится вашим планом с Visor. В настройках ChatGPT, в разделе «Использование», разрешите Visor использовать план и попробуйте снова.</string>
     <string name="ai_chatgpt_expired">Вы вышли: войдите снова</string>
     <string name="ai_chatgpt_failed">Не удалось войти: %1$s</string>
+    <string name="ai_chatgpt_other_sub">Если страница ChatGPT показывает ошибку или нужно сменить аккаунт либо рабочее пространство</string>
     <string name="ai_web_unavailable">Эта модель не умеет искать в интернете</string>
     <string name="ai_audio_unavailable">Эта модель не принимает аудио</string>
     <string name="ai_key_checking">Спрашиваем у провайдера…</string>
@@ -783,6 +792,7 @@
     <string name="access_calendar_why">Чтобы Meta AI мог сказать, что у вас в календаре.</string>
     <string name="access_location_always">Местоположение всегда</string>
     <string name="access_location_always_why">Чтобы место отмечалось и при закрытом Visor. Выберите «Разрешить всегда».</string>
+    <string name="access_location_always_why_iphone">Чтобы место отмечалось и при закрытом Visor. Выберите «Всегда».</string>
     <string name="access_wifi">Wi-Fi поблизости</string>
     <string name="access_wifi_why">Для импорта и вида с камеры по Wi-Fi Direct.</string>
     <string name="access_companion">Сопутствующее устройство</string>
@@ -884,6 +894,7 @@
     <string name="backup_keys_warn_title">Включить ключи и аккаунты?</string>
     <string name="backup_keys_warn_intro">Копия будет зашифрована выбранной вами парольной фразой и будет содержать:</string>
     <string name="backup_keys_warn_items">Приватные ключи очков, Neural Band и toolkit\nСессию входа в Meta\nAPI-ключи ИИ и Live AI, облачного голоса и вход ChatGPT\nУчётные данные и OAuth-токены MCP-интеграций\nКлюч RTMP-потока, пароль Wi-Fi для Live, учётные данные Spotify и токены разработчика / VDK</string>
+    <string name="backup_keys_warn_iphone">Приватные ключи очков, Neural Band и toolkit\nСессию входа в Meta\nAPI-ключи ИИ и Live AI, облачного голоса и вход ChatGPT\nУчётные данные и OAuth-токены MCP-интеграций\nКлюч RTMP-потока</string>
     <string name="backup_keys_warn_risk">Любой, у кого есть файл и парольная фраза, сможет управлять очками и использовать эти аккаунты. Храните файл бережно и удалите его после переноса на другой телефон.</string>
     <string name="backup_keys_warn_confirm">Включить ключи</string>
     <string name="backup_encrypt_title">Зашифровать копию</string>
@@ -919,6 +930,7 @@
     <string name="about_report">Сообщить о проблеме</string>
     <string name="about_discuss">Начать обсуждение</string>
     <string name="about_star">Поставить звезду</string>
+    <string name="about_privacy">Политика конфиденциальности</string>
     <string name="star_title">Нравится Visor?</string>
     <string name="star_ok">Поставить звезду на GitHub</string>
     <string name="star_no">Позже</string>
@@ -936,6 +948,7 @@
     <string name="event_log_empty">Пока ничего не произошло</string>
     <string name="event_log_bug_report">Получить отчёт об ошибке с очков</string>
     <string name="bug_report_asked">Отчёт об ошибке придёт в Download/Visor</string>
+    <string name="bug_report_asked_share">Отчёт об ошибке в пути. Когда он придёт, откроется меню «Поделиться».</string>
 
     <!-- Onboarding -->
     <string name="onboard_begin">Начать</string>
@@ -965,6 +978,8 @@
     <string name="onboard_paired_here">Сопряжены с этим телефоном</string>
     <string name="onboard_set_up_here">Настроены на этом телефоне</string>
     <string name="onboard_not_pairing">Не в режиме сопряжения</string>
+    <string name="onboard_not_pairing_body">Скорее всего, они откажут этому телефону. Сложите обе дужки и удерживайте кнопку съёмки 5 секунд, пока индикатор внутри не замигает синим.</string>
+    <string name="onboard_try_anyway">Всё равно попробовать</string>
     <string name="onboard_bluetooth_off">Bluetooth выключен.</string>
     <string name="onboard_turn_on">Включить</string>
     <string name="onboard_linking_title">Сопряжение</string>
@@ -980,6 +995,22 @@
     <string name="onboard_choose_again">Выбрать снова</string>
     <string name="onboard_bond_refused">В сопряжении отказано. Снова переведите очки в режим сопряжения.</string>
     <string name="onboard_bond_no_answer">Очки не ответили на запрос сопряжения.</string>
+    <string name="onboard_confirm_iphone">Если iPhone запросит сопряжение, нажмите «Создать пару». Код не показывается.</string>
+    <string name="onboard_bond_unanswered">Запрос сопряжения остался без ответа.</string>
+    <string name="switches_title">Уведомления, сообщения и контакты</string>
+    <string name="switches_open">В Настройках откройте Bluetooth.</string>
+    <string name="switches_find">Нажмите ⓘ рядом с очками.</string>
+    <string name="switches_on">Включите «Показ уведомлений» и «Синхронизация контактов».</string>
+    <string name="switches_on_display">Включите «Показ уведомлений», «Синхронизация контактов» и «Доступ к системным уведомлениям».</string>
+    <string name="switches_settings">Открыть Настройки</string>
+    <string name="switch_texts">Показ уведомлений</string>
+    <string name="switch_contacts">Синхронизация контактов</string>
+    <string name="switch_notifications">Доступ к системным уведомлениям</string>
+    <string name="profile_connected">Подключён</string>
+    <string name="profile_connecting">Подключение…</string>
+    <string name="profile_off">Не подключён</string>
+    <string name="forget_phone_title">Забудьте их и на iPhone</string>
+    <string name="forget_phone_text">В Настройках откройте Bluetooth, нажмите ⓘ рядом с очками, затем «Забыть это устройство».</string>
     <string name="onboard_step_meta">Связываемся с Meta</string>
     <string name="onboard_step_connect">Подключаемся к очкам</string>
     <string name="onboard_step_finish">Сохраняем этот телефон в очках</string>
@@ -1336,4 +1367,6 @@
     <string name="toolkit_ready_sub">Теперь приложения могут использовать экран и движение очков.</string>
     <string name="app_language">Язык приложения</string>
     <string name="app_language_system">Язык телефона</string>
+    <string name="a11y_video_position">Позиция воспроизведения</string>
+    <string name="a11y_time_of">%1$s из %2$s</string>
 </resources>
